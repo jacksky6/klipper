@@ -559,7 +559,7 @@ config STM32_CANBUS_PH13_PH14
 
 config STM32_PN532_UART_BRIDGE
     bool "PN532 four-port UART bridge" if LOW_LEVEL_OPTIONS
-    depends on MACH_STM32G0B1 && STM32_MMENU_CANBUS_PD0_PD1
+    depends on MACH_STM32G0B1 && STM32_MMENU_CANBUS_PB8_PB9
     help
         Enable the dedicated PN532 board's USART1 through USART4 at
         115200 baud. Uses PB6/PB7, PA2/PA3, PB10/PB11 and PA0/PA1.
