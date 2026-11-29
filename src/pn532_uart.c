@@ -47,17 +47,10 @@ command_pn532_uart_query(uint32_t *args)
     uint8_t status = 0, count = 0, data[UART_FRAGMENT];
     if (operation == UART_READ && !len) {
         count = pn532_uart_read(uart->channel, data, sizeof(data), &status);
-        // Debug: report any error status
-        if (status) {
-            output("pn532_debug channel=%u status=0x%02x count=%u",
-                   uart->channel, status, count);
-        }
     } else if (operation == UART_WRITE && len && len <= UART_FRAGMENT) {
         const uint8_t *tx = command_decode_ptr(args[4]);
-        if (!pn532_uart_write(uart->channel, tx, len)) {
+        if (!pn532_uart_write(uart->channel, tx, len))
             status = PN532_UART_TX_FULL;
-            output("pn532_debug channel=%u TX_FULL", uart->channel);
-        }
     } else if (operation == UART_CLEAR_RX && !len) {
         pn532_uart_clear_rx(uart->channel);
     } else {
