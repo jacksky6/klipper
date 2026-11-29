@@ -12,7 +12,8 @@
 #include "pn532_uart.h" // pn532_uart_init
 #include "sched.h" // DECL_INIT
 
-DECL_CONSTANT_STR("RESERVE_PINS_pn532_uart", "PB6,PB7,PA2,PA3,PB10,PB11,PA0,PA1");
+DECL_CONSTANT_STR("RESERVE_PINS_pn532_uart",
+                  "PB6,PB7,PA2,PA3,PB10,PB11,PA0,PA1");
 
 #define UART_BAUD 115200
 #define RX_SIZE 512

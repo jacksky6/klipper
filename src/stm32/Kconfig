@@ -562,6 +562,7 @@ config STM32_PN532_UART_BRIDGE
     depends on MACH_STM32G0B1 && STM32_MMENU_CANBUS_PB8_PB9
     help
         Enable the dedicated PN532 board's USART1 through USART4 at
-        115200 baud. Uses PB6/PB7, PA2/PA3, PB10/PB11 and PA0/PA1.
+        115200 baud with CAN on PB8/PB9. UART pin pairs are PB6/PB7,
+        PA2/PA3, PB10/PB11 and PA0/PA1.
 
 endif
