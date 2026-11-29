@@ -62,9 +62,11 @@ uart_irq(uint8_t channel)
     if (isr & USART_ISR_RXNE_RXFNE) {
         uint8_t byte = regs->RDR;
         uint16_t next = (buf->rx_write + 1) % RX_SIZE;
-        if (next == buf->rx_read)
+        if (next == buf->rx_read) {
             buf->rx_status |= PN532_UART_RX_OVERFLOW;
-        else if (!errors) {
+        } else {
+            // Always save the byte to the buffer, even if errors occurred.
+            // Errors are separately flagged in rx_status for host diagnosis.
             buf->rx[buf->rx_write] = byte;
             buf->rx_write = next;
         }
@@ -157,11 +159,8 @@ pn532_uart_read(uint8_t channel, uint8_t *data, uint8_t max_len,
     struct uart_buffer *buf = &uart_buffers[channel];
     irqstatus_t flag = irq_save();
     *status = buf->rx_status;
-    if (*status) {
-        pn532_uart_clear_rx(channel);
-        irq_restore(flag);
-        return 0;
-    }
+    // Read available data first. The host can decide whether to use data
+    // that arrived alongside error flags, or clear the buffer after read.
     uint8_t len = 0;
     while (len < max_len && buf->rx_read != buf->rx_write) {
         data[len++] = buf->rx[buf->rx_read];
