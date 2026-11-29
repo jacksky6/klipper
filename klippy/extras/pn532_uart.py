@@ -45,8 +45,8 @@ class Pn532Uart:
 
         gcode = printer.lookup_object('gcode')
         gcode.register_mux_command(
-            'PN532_UART_LOOPBACK', 'PORT', self._section.split()[1],
-            self.cmd_PN532_UART_LOOPBACK,
+            'NFC_UART_LOOPBACK', 'PORT', self._section.split()[1],
+            self.cmd_NFC_UART_LOOPBACK,
             desc="Test a PN532 UART port with TX wired to RX")
 
     def _build_config(self):
@@ -117,7 +117,7 @@ class Pn532Uart:
         with self._lock:
             self._request(CLEAR_RX)
 
-    def cmd_PN532_UART_LOOPBACK(self, gcmd):
+    def cmd_NFC_UART_LOOPBACK(self, gcmd):
         count = gcmd.get_int('COUNT', 64, minval=1, maxval=511)
         expected = bytes(bytearray((i % 256 for i in range(count))))
         received = bytearray()

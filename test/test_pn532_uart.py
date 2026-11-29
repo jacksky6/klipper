@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from klippy.extras import pn532_uart
+from klippy import gcode
 
 
 class TestPn532Uart(unittest.TestCase):
@@ -37,6 +38,24 @@ class TestPn532Uart(unittest.TestCase):
             "config_pn532_uart oid=3 channel=0")
         self.mcu.register_serial_response.assert_called_once_with(
             self.port._handle_result, pn532_uart.RESULT, 3)
+
+    def test_loopback_runs_through_klipper_gcode_parser(self):
+        printer = Mock()
+        printer.get_start_args.return_value = {}
+        dispatch = gcode.GCodeDispatch(printer)
+        registration = self.mcu.register_mux_command.call_args
+        name = registration.args[0]
+        dispatch.register_mux_command(*registration.args, **registration.kwargs)
+        output = []
+        dispatch.register_output_handler(output.append)
+        dispatch._handle_ready()
+        self.completion.wait.side_effect = [
+            {'status': 0, 'data': b''},
+            {'status': 0, 'data': b''},
+            {'status': 0, 'data': b'\x00'},
+        ]
+        dispatch.run_script_from_command(name + " PORT=lane0 COUNT=1")
+        self.assertTrue(any("loopback passed" in line for line in output))
 
     def test_write_fragments(self):
         data = bytes(range(93))
@@ -91,7 +110,7 @@ class TestPn532Uart(unittest.TestCase):
             {'status': 0, 'data': data[:46]},
             {'status': 0, 'data': data[46:]},
         ]
-        self.port.cmd_PN532_UART_LOOPBACK(gcmd)
+        self.port.cmd_NFC_UART_LOOPBACK(gcmd)
         gcmd.respond_info.assert_called_once_with(
             "[pn532_uart lane0] UART loopback passed (47 bytes)")
 
