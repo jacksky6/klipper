@@ -25,6 +25,7 @@ LOG = logging.getLogger(__name__)
 # Same dB values and CIU_RFCfg encodings as Happy Hare's rx_gain.py.
 RX_GAIN_CODES = {18: 2, 23: 3, 33: 4, 38: 5, 43: 6, 48: 7}
 RX_GAIN_VALUES = (0,) + tuple(sorted(RX_GAIN_CODES))
+DEFAULT_RX_GAIN = 23
 # UM0701-02 RFConfiguration CfgItem 0x0A defaults, also used by nfcpy.
 TYPE_A_106_ANALOG = bytes.fromhex("59 f4 3f 11 4d 85 61 6f 26 62 87")
 
@@ -35,6 +36,14 @@ class TestError(RuntimeError):
 
 class FrameTimeout(TestError):
     pass
+
+
+def configured_rx_gain(config, default):
+    value = config.getint("rx_gain", default, minval=0)
+    if value not in RX_GAIN_VALUES:
+        raise config.error("rx_gain must be 0 (keep current setting) or "
+                           "18, 23, 33, 38, 43, 48 dB")
+    return value
 
 
 def make_frame(command):
@@ -79,7 +88,8 @@ class HsuFrames:
 
 
 class Reader:
-    def __init__(self, transport, reactor, name, debug=False, rx_gain=0):
+    def __init__(self, transport, reactor, name, debug=False,
+                 rx_gain=DEFAULT_RX_GAIN):
         self.transport = transport
         self.reactor = reactor
         self.name = name
@@ -372,15 +382,15 @@ class PN532UartTest:
         if not 1 <= len(names) <= 4 or len(set(names)) != len(names):
             raise config.error("ports must list 1 to 4 unique pn532_uart names")
         debug = config.getboolean("debug", False)
-        rx_gain = config.getint("rx_gain", 0, minval=0)
-        if rx_gain not in RX_GAIN_VALUES:
-            raise config.error("rx_gain must be 0 (keep current setting) or "
-                               "18, 23, 33, 38, 43, 48 dB")
+        # Preserve the original global option as a fallback for existing
+        # configurations; each reader section can select its own gain.
+        default_gain = configured_rx_gain(config, DEFAULT_RX_GAIN)
         self.readers = []
         for name in names:
             section = "pn532_uart " + name
             if not config.has_section(section):
                 raise config.error("Missing [%s] section" % section)
+            rx_gain = configured_rx_gain(config.getsection(section), default_gain)
             transport = printer.load_object(config, section)
             self.readers.append(Reader(transport, self.reactor, name, debug,
                                        rx_gain))

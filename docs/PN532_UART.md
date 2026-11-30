@@ -212,9 +212,29 @@ not. Successful scans release the target and turn RF off. Waiting continues
 to yield through the Klipper reactor; this is a bounded diagnostic command,
 not a background polling service.
 
-The optional `rx_gain` setting in `[pn532_uart_test]` applies to the listed
-test readers at initialization. It uses exactly the Happy Hare PN532 dB
-values: `0, 18, 23, 33, 38, 43, 48`. The default is zero. A nonzero selection
+Set the optional `rx_gain` in each `[pn532_uart <name>]` section to choose
+that reader's gain independently. The default is **23 dB**, selected after
+the board owner's close-contact card tests. This is a project default,
+not a claim that 23 dB is best for every antenna or mounting position.
+
+```ini
+[pn532_uart port1]
+uart_mcu: rfid
+uart_channel: 0
+# rx_gain: 23
+```
+
+Omitting the setting selects 23 dB. To choose a different gain, uncomment
+the line and change its value. Supported values match Happy Hare's PN532
+choices: `0, 18, 23, 33, 38, 43, 48`. The earlier global setting in
+`[pn532_uart_test]` remains supported as a fallback for existing users:
+an explicit per-reader setting takes priority, then the global setting,
+then the 23 dB default. Explicit zero is respected at either level.
+
+Every initialization, including the automatic initialization before a
+first `READ` / `DATA` and after a communication failure, applies that
+reader's selected gain. It remains active through ordinary scans without
+repeating the configuration write on each read. A nonzero selection
 uses the same gain codes as HH's `rx_gain.py`. The value is installed through
 the PN532 Type A 106 kbps analog profile (`RFConfiguration`, CfgItem `0x0A`).
 Only the RxGain bits of the documented profile are changed; the remaining
@@ -228,7 +248,8 @@ Changing only the idle register does not provide that guarantee.
 `ACTION=GAIN RX_GAIN=48` changes only the selected reader(s) without editing
 the configuration. The selected value is reapplied by a later `INIT` in the
 same Klipper session. `STATUS` reports this software selection. Restarting
-Klipper returns the selection to the configuration value.
+Klipper returns the selection to the per-reader/global configuration value,
+or 23 dB when neither was specified.
 
 Zero means **do not write the gain register**. It does not restore a previous
 or power-on gain. For a comparison after setting 48 dB, explicitly select
@@ -310,6 +331,12 @@ initialization writes, the single-request size limit, failure/recovery,
 ordinary scan framing, and the existing multi-reader/error handling.
 The fake also models the PN532's analog profile reload during passive
 activation, so an idle-only gain register write fails the regression.
+
+The default/per-reader gain update brings the full PN532 suite to 80 tests.
+Coverage includes 23 dB on automatic DATA initialization, profile retention
+across later scans, per-reader/global precedence including explicit zero,
+actual Klipper option-access tracking, invalid settings, and temporary
+overrides surviving recovery while restart reloads configured defaults.
 
 The content-read addition brings the suite to 56 tests. New coverage
 includes the native Klipper G-code parser, target lifetime across page
