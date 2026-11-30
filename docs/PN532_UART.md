@@ -2,7 +2,8 @@
 
 This branch adds four hardware UART channels on the STM32G0B1 bridge
 board. The MCU transports bytes; the host diagnostic module implements
-PN532 HSU commands. It does not move motors or integrate with Happy Hare.
+PN532 HSU commands. The MCU connection can use CAN on PB8/PB9 or native
+Klipper USB on PA11/PA12. It does not move motors or integrate with Happy Hare.
 
 ## Files and installation
 
@@ -16,6 +17,8 @@ can deliver the same source that was tested:
 * `test/test_pn532_uart.py`: host transport tests.
 * `test/test_pn532_uart_test.py`: diagnostic plugin regression tests.
 * `test/test_pn532_ndef.py`: transport-independent content parser tests.
+* `test/test_pn532_kconfig.py`: supported MCU transport selection tests.
+* `test/configs/stm32g0b1-pn532-uart-usb.config`: native USB compile profile.
 
 On printer 140, the build checkout and running Klipper checkout are
 different. After updating the build checkout, copy all three modules:
@@ -29,9 +32,9 @@ cp klippy/extras/pn532_ndef.py ~/klipper/klippy/extras/pn532_ndef.py
 ```
 
 For a first installation, adapt the sample configuration with the board's
-CAN UUID and include it from `printer.cfg`. When upgrading, retain the
-existing configuration and UUID. The commands and configuration names
-have not changed.
+CAN UUID or USB serial device and include it from `printer.cfg`. When
+upgrading without changing transport, retain the existing configuration
+and MCU address. The commands and configuration names have not changed.
 
 Klipper loads the copied Python modules on its next restart. Copying files
 does not update an already running process.
@@ -39,6 +42,51 @@ does not update an already running process.
 The 2026-11-30 initialization fix changes only the diagnostic Python module.
 It does not change MCU code or bridge protocol version 1, and does not
 require rebuilding or flashing MCU firmware.
+
+## Native USB connection
+
+Enable extra low-level options in `make menuconfig`, select STM32G0B1,
+choose `USB (on PA11/PA12)`, and enable `PN532 four-port UART bridge`.
+Keep the clock reference and bootloader offset matched to the actual board.
+The USB connector must route its data pins to the MCU's native USB pins;
+a power-only connector cannot provide this connection.
+
+Changing a CAN application to USB requires rebuilding and flashing MCU
+firmware. The existing Python modules, bridge protocol version 1, 46-byte
+fragments, UART pin mapping and `NFC_UART_TEST` commands are unchanged.
+Host transport goes through the standard Klipper MCU object, not a CAN
+API inside the PN532 driver.
+
+After flashing, find the application's actual device path with:
+
+```sh
+ls /dev/serial/by-id/
+```
+
+Use that path in place of **both** CAN options in `[mcu rfid]`:
+
+```ini
+[mcu rfid]
+serial: /dev/serial/by-id/REPLACE_WITH_USB_DEVICE
+```
+
+Keep `uart_mcu: rfid`, channels 0..3 and the test reader list unchanged.
+Restart Klipper after updating the MCU connection, then run the same
+initialization and card-read tests for each of the four ports. This is a
+single Klipper USB MCU with four internal reader channels.
+
+`test/configs/stm32g0b1-pn532-uart-usb.config` is a **compile-test** profile
+using the internal clock and no bootloader; it is not a ready-to-flash
+configuration for a board with an installed bootloader. For compile checks,
+copy it to a disposable config and build with `KCONFIG_CONFIG` and `OUT`
+pointing to separate paths. Check that the resulting dictionary includes
+`RESERVE_PINS_USB=PA11,PA12`, the eight PN532 UART pins, bridge version 1,
+and the three `config_pn532_uart`, `pn532_uart_query`, and
+`pn532_uart_result` messages.
+
+The original CAN compile profile is retained. Regression tests check that
+both supported transports enable the bridge and that UART host transports,
+other CAN pin mappings and other MCUs cannot accidentally enable it.
 
 ## Commands
 
