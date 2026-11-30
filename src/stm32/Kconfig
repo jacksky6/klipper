@@ -564,6 +564,7 @@ config STM32_PN532_UART_BRIDGE
     help
         Enable the dedicated PN532 board's USART1 through USART4 at
         115200 baud with CAN on PB8/PB9 or native USB on PA11/PA12.
-        UART pin pairs are PB6/PB7, PA2/PA3, PB10/PB11 and PA0/PA1.
+        Channels 0 through 3 follow PCB connector order: PB6/PB7,
+        PB10/PB11, PA2/PA3 and PA0/PA1 (TX/RX).
 
 endif

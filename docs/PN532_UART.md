@@ -18,6 +18,7 @@ can deliver the same source that was tested:
 * `test/test_pn532_uart_test.py`: diagnostic plugin regression tests.
 * `test/test_pn532_ndef.py`: transport-independent content parser tests.
 * `test/test_pn532_kconfig.py`: supported MCU transport selection tests.
+* `test/test_pn532_uart_mapping.py`: connector mapping and UART IRQ tests.
 * `test/configs/stm32g0b1-pn532-uart-usb.config`: native USB compile profile.
 
 On printer 140, the build checkout and running Klipper checkout are
@@ -42,6 +43,26 @@ does not update an already running process.
 The 2026-11-30 initialization fix changes only the diagnostic Python module.
 It does not change MCU code or bridge protocol version 1, and does not
 require rebuilding or flashing MCU firmware.
+
+## UART connector mapping
+
+`uart_channel` is zero-based and follows physical connector order. The
+STM32 peripheral number is internal to the firmware:
+
+| Connector | `uart_channel` | Peripheral | MCU TX | MCU RX |
+| --- | --- | --- | --- | --- |
+| TX1/RX1 | 0 | USART1 | PB6 | PB7 |
+| TX2/RX2 | 1 | USART3 | PB10 | PB11 |
+| TX3/RX3 | 2 | USART2 | PA2 | PA3 |
+| TX4/RX4 | 3 | USART4 | PA0 | PA1 |
+
+The second and third channels were exchanged on 2026-11-30 to match PCB
+routing. Both the pin table and interrupt dispatch use this mapping, for
+CAN and USB builds. Applying it requires rebuilding and flashing the MCU;
+updating Python files alone does not change the mapping. Protocol version 1
+and the sample configuration's ordered channels `0, 1, 2, 3` are retained.
+If an earlier test configuration manually swapped channels 1 and 2,
+restore their normal order when flashing the new firmware.
 
 ## Native USB connection
 
@@ -409,6 +430,13 @@ From the repository root:
 ```sh
 python3 -m unittest discover -s test -p 'test_pn532*.py' -v
 ```
+
+The UART mapping tests compile the actual STM32 driver with simulated
+peripheral registers using a native `cc` or `gcc`. They check pin/alternate
+function selection, each port's RX/TX through its registered interrupt
+handler, and simultaneous USART3/4 reception. They are skipped
+when no native C compiler is available; hardware reads remain a separate
+validation after flashing.
 
 The diagnostic fake reproduces the observed pre-SAM behavior by ignoring
 unprefixed commands until SAM succeeds. The regression checks verify both

@@ -13,7 +13,7 @@
 #include "sched.h" // DECL_INIT
 
 DECL_CONSTANT_STR("RESERVE_PINS_pn532_uart",
-                  "PB6,PB7,PA2,PA3,PB10,PB11,PA0,PA1");
+                  "PB6,PB7,PB10,PB11,PA2,PA3,PA0,PA1");
 
 #define UART_BAUD 115200
 #define RX_SIZE 512
@@ -23,9 +23,10 @@ static const struct uart_pins {
     USART_TypeDef *regs;
     uint8_t tx, rx, af;
 } uart_pins[PN532_UART_CHANNELS] = {
+    // Logical channels follow PCB connector order, not USART numbering.
     { USART1, GPIO('B', 6), GPIO('B', 7), 0 },
-    { USART2, GPIO('A', 2), GPIO('A', 3), 1 },
     { USART3, GPIO('B', 10), GPIO('B', 11), 4 },
+    { USART2, GPIO('A', 2), GPIO('A', 3), 1 },
     { USART4, GPIO('A', 0), GPIO('A', 1), 4 },
 };
 
@@ -91,13 +92,13 @@ pn532_usart1_irq(void)
 void
 pn532_usart2_irq(void)
 {
-    uart_irq(1);
+    uart_irq(2);
 }
 
 void
 pn532_usart3_4_irq(void)
 {
-    uart_irq(2);
+    uart_irq(1);
     uart_irq(3);
 }
 
