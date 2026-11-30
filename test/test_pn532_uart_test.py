@@ -265,6 +265,64 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.plugin.readers[0].last_data["ndef_hex"],
                          message.hex())
 
+    def set_raw_card(self, content, offset=144):
+        port, _ = self.set_card('{}')
+        port.memory[16:512] = bytes(496)
+        # Exact first block captured from the user's card over I2C and UART.
+        port.memory[16:32] = bytes.fromhex(
+            "5b f5 92 64 ff ff ff ff 95 4b 68 ff 8e 38 d3 60")
+        port.memory[16 + offset:16 + offset + len(content)] = content
+        return port
+
+    def test_data_raw_header_reads_full_capacity_and_decodes_complete_json(self):
+        port = self.set_raw_card(b'{"max_temp":"240","spool_id":"123"}\xfe')
+        output = self.run_command(ACTION="DATA", PORT="1")
+        text = '\n'.join(output)
+        self.assertIn('format=raw_json', text)
+        self.assertIn('spool_id=123 (display only)', text)
+        self.assertIn('"max_temp": "240"', text)
+        data = self.plugin.readers[0].last_data
+        self.assertEqual(data['format'], 'raw_json')
+        self.assertEqual(data['json_offset'], 144)
+        self.assertEqual(len(bytes.fromhex(data['raw_hex'])), 496)
+        self.assertEqual(port.read_pages, [3] + list(range(4, 128, 4)))
+        self.assertEqual(data['spool_ids'], ['123'])
+        self.assertFalse(port.target_selected)
+
+    def test_data_raw_json_tail_is_not_claimed_as_complete_json(self):
+        self.set_raw_card(b'"max_temp":"240",\n"spool_id":"123"\n}\xfe')
+        output = self.run_command(ACTION="DATA", PORT="1")
+        text = '\n'.join(output)
+        self.assertIn('format=raw', text)
+        self.assertIn('candidate spool_id=123', text)
+        self.assertIn('unverified', text)
+        self.assertNotIn('JSON:\n', text)
+        data = self.plugin.readers[0].last_data
+        self.assertEqual(data['spool_ids'], [])
+        self.assertEqual(data['candidate_spool_ids'], ['123'])
+        self.assertEqual(data['records'], [])
+        self.assertTrue(self.plugin.readers[0].initialized)
+
+    def test_data_raw_final_page_failure_does_not_publish_early_json(self):
+        port = self.set_raw_card(b'{"spool_id":123}', offset=32)
+        port.fail_page = 124
+        with self.assertLogs(module.LOG, level='WARNING'):
+            output = self.run_command(ACTION='DATA', PORT='1')
+        self.assertIn('page 124', output[0])
+        self.assertNotIn('spool_id=123', '\n'.join(output))
+        self.assertIsNone(self.plugin.readers[0].last_data)
+        self.assertFalse(port.target_selected)
+
+    def test_data_malformed_standard_ndef_does_not_use_raw_json_fallback(self):
+        port, _ = self.set_card('{"spool_id":123}')
+        # A standard NDEF TLV exists, but its message-begin bit is invalid.
+        port.memory[18] &= ~0x80
+        with self.assertLogs(module.LOG, level='WARNING'):
+            output = self.run_command(ACTION='DATA', PORT='1')
+        self.assertIn('message-begin', output[0])
+        self.assertIsNone(self.plugin.readers[0].last_data)
+        self.assertLess(port.read_pages[-1], 124)
+
     def test_data_no_tag_does_not_read_pages_or_keep_old_content(self):
         port, _ = self.set_card('{"spool_id":123}')
         self.run_command(ACTION="DATA", PORT="1")

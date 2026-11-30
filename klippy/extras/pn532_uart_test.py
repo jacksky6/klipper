@@ -15,7 +15,8 @@ import logging
 import math
 
 from .pn532_uart import Pn532UartError
-from .pn532_ndef import TagDataError, locate_ndef, decode_ndef
+from .pn532_ndef import (TagDataError, NonNdefLayout, locate_ndef, decode_ndef,
+                         decode_raw_content)
 
 
 ACK = bytes.fromhex("00 00 ff 00 ff 00")
@@ -257,9 +258,13 @@ class Reader:
             raise
         self._release_target(data[1])
         if card_data is not None:
-            description += " | NDEF bytes=%d | records=%d" % (
-                len(bytes.fromhex(card_data["ndef_hex"])),
-                len(card_data["records"]))
+            if card_data['format'] == 'ndef':
+                description += " | NDEF bytes=%d | records=%d" % (
+                    len(bytes.fromhex(card_data["ndef_hex"])),
+                    len(card_data["records"]))
+            else:
+                description += " | format=%s | user bytes=%d" % (
+                    card_data['format'], len(bytes.fromhex(card_data['raw_hex'])))
         return description, card_data
 
     def _release_target(self, target):
@@ -307,14 +312,26 @@ class Reader:
             raise TagDataError("Unsupported Type 2 Capability Container: "
                                + cc.hex(" "))
         memory = bytearray()
+        raw_layout = False
         while True:
             # Overlap the final block if necessary; don't read past the
             # advertised data area into lock/configuration pages.
             start = min(len(memory), capacity - 16)
             block = self._read_type2_block(target[1], 4 + start // 4, deadline)
             memory.extend(block[len(memory) - start:])
+            if raw_layout:
+                if len(memory) == capacity:
+                    break
+                continue
             try:
                 extent = locate_ndef(memory, capacity)
+            except NonNdefLayout as error:
+                LOG.info('PN532 [%s] %s; reading full %d-byte raw user area',
+                         self.name, error, capacity)
+                raw_layout = True
+                if len(memory) == capacity:
+                    break
+                continue
             except TagDataError:
                 LOG.warning("PN532 [%s] Type2 raw user bytes: %s",
                             self.name, memory.hex(" "))
@@ -323,18 +340,27 @@ class Reader:
                 offset, length = extent
                 if len(memory) >= offset + length:
                     break
-        message = bytes(memory[offset:offset + length])
-        # Keep decoding strict: no accepting a partial read or extracting
-        # JSON-looking fragments from corrupt/binary data.
-        records = decode_ndef(message)
-        return {"uid": target[6:6 + target[5]].hex(":").upper(),
+        if raw_layout:
+            # Read the whole CC-bounded area before interpreting anything,
+            # including data after FE and JSON that appears in an early block.
+            LOG.info('PN532 [%s] raw user area (%d bytes): %s',
+                     self.name, len(memory), memory.hex(' '))
+            content = decode_raw_content(bytes(memory))
+            message = b''
+        else:
+            message = bytes(memory[offset:offset + length])
+            # A malformed standard NDEF message must not enter raw fallback.
+            content = {'format': 'ndef', 'records': decode_ndef(message),
+                       'candidate_spool_ids': []}
+        result = {"uid": target[6:6 + target[5]].hex(":").upper(),
                 "atqa": target[2:4].hex().upper(), "sak": "%02X" % target[4],
                 "cc": cc.hex(), "capacity": capacity,
                 "raw_hex": memory.hex(), "ndef_hex": message.hex(),
-                "records": records,
                 "spool_ids": list(dict.fromkeys(
-                    record["spool_id"] for record in records
+                    record["spool_id"] for record in content['records']
                     if "spool_id" in record))}
+        result.update(content)
+        return result
 
 
 class PN532UartTest:
@@ -438,6 +464,14 @@ class PN532UartTest:
                  json.dumps(data, ensure_ascii=False))
         gcmd.respond_info("%s | CC %s | capacity=%d bytes" % (
             identity, data["cc"].upper(), data["capacity"]))
+        if data['format'] == 'raw_json':
+            gcmd.respond_info('%s | non-NDEF JSON at user byte offset %d'
+                              % (identity, data['json_offset']))
+        elif data['format'] == 'raw':
+            gcmd.respond_info('WARNING: %s | %s' % (
+                identity, data['parse_warning']))
+            gcmd.respond_info('%s | raw text (escaped): %s' % (
+                identity, json.dumps(data['raw_text'], ensure_ascii=False)))
         for index, record in enumerate(data["records"], 1):
             label = "%s | Record %d [%s]" % (identity, index, record["type"])
             if "json" in record:
@@ -450,6 +484,10 @@ class PN532UartTest:
                 gcmd.respond_info(label + " hex: " + record["payload_hex"])
         for spool in data["spool_ids"]:
             gcmd.respond_info("%s | spool_id=%s (display only)" % (identity, spool))
+        for spool in data['candidate_spool_ids']:
+            gcmd.respond_info('%s | candidate spool_id=%s '
+                              '(unverified raw field; display only)'
+                              % (identity, spool))
 
     def get_status(self, eventtime):
         return {"ports": {

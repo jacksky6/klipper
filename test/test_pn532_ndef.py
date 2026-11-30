@@ -21,6 +21,69 @@ def record(payload, kind=b"T", tnf=1, flags=0xc0, ident=None):
 
 
 class NdefTests(unittest.TestCase):
+    def test_raw_json_after_binary_prefix_and_before_binary_suffix(self):
+        prefix = bytes.fromhex('5b f5 92 64 ff ff ff ff') + bytes(128)
+        content = '{"material":"测试","spool_id":"123","note":"} \\\" {"}'.encode()
+        data = prefix + content + b'\xfe\xff\x00'
+        result = ndef.decode_raw_content(data)
+        self.assertEqual(result['format'], 'raw_json')
+        self.assertEqual(result['json_offset'], len(prefix))
+        self.assertEqual(result['records'][0]['json']['material'], '测试')
+        self.assertEqual(result['records'][0]['spool_id'], '123')
+        self.assertEqual(result['candidate_spool_ids'], [])
+
+    def test_raw_json_arrays_and_braces_inside_strings(self):
+        data = b'\xff{"items":[{"spool_id":123}],"note":"[{}]"}\xfe'
+        result = ndef.decode_raw_content(data)
+        self.assertEqual(result['format'], 'raw_json')
+        self.assertEqual(result['records'][0]['spool_id'], '123')
+
+    def test_raw_json_tail_is_only_an_unverified_candidate(self):
+        data = b'\x5b\xf5\xfe' + bytes(140) + b'"max_temp":"240","spool_id":"123"}'
+        result = ndef.decode_raw_content(data)
+        self.assertEqual(result['format'], 'raw')
+        self.assertEqual(result['records'], [])
+        self.assertEqual(result['candidate_spool_ids'], ['123'])
+        self.assertIn('No complete JSON', result['parse_warning'])
+
+    def test_raw_does_not_salvage_nested_json_from_incomplete_outer_object(self):
+        data = b'\xff{"outer":{"spool_id":123}'
+        result = ndef.decode_raw_content(data)
+        self.assertEqual(result['format'], 'raw')
+        self.assertEqual(result['records'], [])
+        self.assertEqual(result['candidate_spool_ids'], ['123'])
+
+    def test_raw_multiple_complete_json_objects_are_not_silently_selected(self):
+        data = b'\xff{"spool_id":123}\x00{"spool_id":456}\xfe'
+        result = ndef.decode_raw_content(data)
+        self.assertEqual(result['format'], 'raw')
+        self.assertEqual(result['records'], [])
+        self.assertIn('Multiple', result['parse_warning'])
+        self.assertEqual(result['candidate_spool_ids'], ['123', '456'])
+
+    def test_raw_invalid_encoding_and_non_json_constants_are_not_accepted(self):
+        for content in (b'{"note":"\xff","spool_id":123}',
+                        b'{"value":NaN,"spool_id":123}',
+                        b'{"value":Infinity,"spool_id":123}'):
+            with self.subTest(content=content):
+                result = ndef.decode_raw_content(b'\xff' + content)
+                self.assertEqual(result['format'], 'raw')
+                self.assertEqual(result['records'], [])
+
+    def test_raw_candidate_ids_are_positive_whole_numbers_and_deduplicated(self):
+        data = (b'"spool_id":0,"spool":-1,"filament":1.5,'
+                b'"spool_id":"123\\nM112","spool_id":"123",'
+                b'"spool_id":123,"spool":456}')
+        result = ndef.decode_raw_content(data)
+        self.assertEqual(result['candidate_spool_ids'], ['123', '456'])
+
+    def test_unknown_tlv_layout_is_distinct_from_malformed_standard_tlv(self):
+        with self.assertRaises(ndef.NonNdefLayout):
+            ndef.locate_ndef(bytes.fromhex('5b f5 92 64'), 496)
+        with self.assertRaises(ndef.TagDataError) as raised:
+            ndef.locate_ndef(bytes.fromhex('03 ff 04 00'), 496)
+        self.assertNotIsInstance(raised.exception, ndef.NonNdefLayout)
+
     def test_tlv_skips_null_control_and_proprietary_values(self):
         data = bytes.fromhex("00 01 03 a0 10 44 fd 02 fe 03 03 05")
         self.assertEqual(ndef.locate_ndef(data, 144), (12, 5))

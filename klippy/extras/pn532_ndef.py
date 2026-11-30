@@ -1,13 +1,18 @@
-# Bounded Type 2 TLV / NDEF decoding for the PN532 UART diagnostic plugin.
+# Type 2 NDEF / raw content decoding for the PN532 UART diagnostic plugin.
 #
 # Copyright (C) 2026 jacksky6 <43677241+jacksky6@users.noreply.github.com>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import json
+import re
 
 
 class TagDataError(ValueError):
     """Readable card data that is unsupported, malformed, or not NDEF."""
+
+
+class NonNdefLayout(TagDataError):
+    """An unrecognized TLV type requires inspecting the raw user area."""
 
 
 def locate_ndef(data, capacity):
@@ -25,7 +30,7 @@ def locate_ndef(data, capacity):
         if kind == 0xfe:
             raise TagDataError("No NDEF message TLV on this tag")
         if kind not in (1, 2, 3, 0xfd):
-            raise TagDataError("Unsupported Type 2 TLV 0x%02X" % kind)
+            raise NonNdefLayout("Unsupported Type 2 TLV 0x%02X" % kind)
         if offset >= len(data):
             break
         length = data[offset]
@@ -65,6 +70,85 @@ def _spool_id(value):
         if result is not None:
             return result
     return None
+
+
+def _json_object_end(data, start):
+    """Find a balanced object's end, respecting strings and escapes."""
+    stack = [ord('}')]
+    quoted = escaped = False
+    for offset in range(start + 1, len(data)):
+        byte = data[offset]
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == ord('\\'):
+                escaped = True
+            elif byte == ord('"'):
+                quoted = False
+        elif byte == ord('"'):
+            quoted = True
+        elif byte in (ord('{'), ord('[')):
+            stack.append(ord('}') if byte == ord('{') else ord(']'))
+        elif byte in (ord('}'), ord(']')):
+            if byte != stack.pop():
+                return None
+            if not stack:
+                return offset + 1
+    return None
+
+
+def _reject_json_constant(value):
+    raise ValueError("Non-JSON constant " + value)
+
+
+def decode_raw_content(data):
+    """Inspect a fully read non-NDEF area, without repairing missing data.
+
+    A single complete UTF-8 JSON object may follow a binary header. If only
+    fragments remain, preserve text and label any spool ID as unverified.
+    Never accept a nested object salvaged from an incomplete outer object.
+    """
+    objects = []
+    offset = 0
+    while True:
+        start = data.find(b'{', offset)
+        if start < 0:
+            break
+        end = _json_object_end(data, start)
+        if end is None:
+            break
+        payload = data[start:end]
+        try:
+            text = payload.decode('utf-8')
+            value = json.loads(text, parse_constant=_reject_json_constant)
+        except (UnicodeError, ValueError):
+            pass
+        else:
+            record = {'tnf': None, 'type': 'application/json', 'id': '',
+                      'payload_hex': payload.hex(), 'text': text, 'json': value}
+            spool = _spool_id(value)
+            if spool is not None:
+                record['spool_id'] = spool
+            objects.append((start, record))
+        offset = end
+    if len(objects) == 1:
+        start, record = objects[0]
+        return {'format': 'raw_json', 'json_offset': start,
+                'records': [record], 'candidate_spool_ids': []}
+    # These are diagnostic candidates only, never verified spool_ids or
+    # commands. Require a closed quoted field and a positive whole number.
+    candidates = []
+    pattern = (rb'"(?:spool_id|spool|filament)"\s*:\s*'
+               rb'(?:"([0-9]+)"|([0-9]+))(?=\s*[,}\x00\xfe]|$)')
+    for match in re.finditer(pattern, data, re.IGNORECASE):
+        value = int(match.group(1) or match.group(2))
+        if value > 0 and str(value) not in candidates:
+            candidates.append(str(value))
+    warning = ('Multiple complete JSON objects; no object selected' if objects
+               else 'No complete JSON object; raw data retained')
+    return {'format': 'raw', 'records': [], 'parse_warning': warning,
+            'candidate_spool_ids': candidates,
+            'raw_text': data.decode('utf-8', 'backslashreplace')}
 
 
 def _decode_record(tnf, kind, ident, payload):

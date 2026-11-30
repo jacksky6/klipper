@@ -109,6 +109,45 @@ byte decoding and automatic `MMU_GATE_MAP` dispatch are not reused here.
 The content parser is separate from the UART transport, which remains
 unchanged; no MCU rebuild or flash is required for this feature.
 
+### Non-NDEF user data
+
+Some existing cards have a binary prefix instead of a standard Type 2 TLV
+sequence. For example, the user's card returned the same first block over
+I2C and CAN/UART: `5B F5 92 64 FF FF FF FF 95 4B 68 FF 8E 38 D3 60`.
+The original strict decoder stopped with `Unsupported Type 2 TLV 0x5B`.
+
+`DATA` now handles an unknown TLV type by reading the **entire** CC-bounded
+user area before interpreting its contents, retaining the existing time
+budget and cleanup rules. `FE` and zero bytes in this raw area do not stop
+the read. Complete raw bytes are logged and saved in `last_data.raw_hex`.
+A failed block, even after readable JSON was found earlier, still rejects
+the read; partial transport data is not published.
+
+If exactly one complete UTF-8 JSON object is found, `format=raw_json`
+identifies this compatibility path, `json_offset` gives its byte offset
+relative to page 4, and the existing JSON/spool-ID display is reused.
+Balanced objects respect quoted strings, escapes and nested arrays.
+Incomplete outer objects are not repaired by accepting a nested object,
+and multiple complete objects are not silently resolved to one choice.
+
+If no unambiguous complete JSON object is available, `format=raw` reports
+a successful raw read with a parsing warning and escaped text. Closed
+fields containing positive whole-number spool IDs may be shown as
+`candidate spool_id=123 (unverified raw field; display only)`. These are
+diagnostic hints, stored in `candidate_spool_ids`, never the verified
+`spool_ids` list. No tag write or Happy Hare command is issued.
+
+This fallback is only for an unknown TLV layout. A recognized standard
+NDEF TLV with an invalid length or malformed NDEF record remains an error;
+it does not silently switch to scanning raw bytes for JSON.
+
+The raw-layout regression uses the exact first block above and reproduces
+the original `0x5B` warning before the fix. The PN532 suite now has 68 tests,
+including raw-capacity reads, JSON tails, ambiguous objects, strict UTF-8,
+unverified candidates and a failure in the last block. The full physical
+card dump and layout still need a hardware `DATA` run after reloading the
+updated host modules; the unit fixture's later bytes are synthetic.
+
 ## Bounded reads and receiver gain
 
 `READ` allows one second for the card response by default. `TIMEOUT` selects
