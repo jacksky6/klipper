@@ -88,6 +88,22 @@ The original CAN compile profile is retained. Regression tests check that
 both supported transports enable the bridge and that UART host transports,
 other CAN pin mappings and other MCUs cannot accidentally enable it.
 
+## Firmware identity
+
+Bridge builds report `RFID-UART-HUB V1.0-<git-commit>` as the MCU version
+shown in Fluidd. `V1.0` identifies the board revision; the suffix is the
+compiled source's Git commit, abbreviated to at least eight characters.
+Tags do not replace the commit identifier. Modified tracked source appends
+`-dirty`. Source archives use `klippy/.version` when present, or `?` when
+the source revision is unknown. Compiler/binutils information remains
+available separately in the MCU build metadata.
+
+This identity is enabled by the bridge's `FIRMWARE_NAME` constant. Builds
+without that constant retain Klipper's original version format. CAN UUIDs,
+the standard `Application: Klipper` discovery response, and bridge protocol
+version 1 remain unchanged. Updating the name on a physical board requires
+flashing a newly built firmware image.
+
 ## Commands
 
 ```text

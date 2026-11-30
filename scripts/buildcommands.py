@@ -477,11 +477,15 @@ def check_output(prog):
         return ""
 
 # Obtain version info from "git" program
-def git_version():
+def git_version(short=False):
     if not os.path.exists('.git'):
         logging.debug("No '.git' file/directory found")
         return ""
-    ver = check_output("git describe --always --tags --long --dirty").strip()
+    command = "git describe --always --tags --long --dirty"
+    if short:
+        # Ignore release tags so branded firmware always names its source commit.
+        command = "git describe --always --dirty --abbrev=8 --exclude=*"
+    ver = check_output(command).strip()
     logging.debug("Got git version: %s" % (repr(ver),))
     return ver
 
@@ -495,7 +499,8 @@ def file_version():
     return ver
 
 def build_version(extra, cleanbuild):
-    version = git_version()
+    firmware_name = HandlerConstants.constants.get('FIRMWARE_NAME')
+    version = git_version(short=bool(firmware_name))
     if not version:
         cleanbuild = False
         version = file_version()
@@ -503,10 +508,12 @@ def build_version(extra, cleanbuild):
             version = "?"
     elif 'dirty' in version:
         cleanbuild = False
-    if not cleanbuild:
+    if not cleanbuild and not firmware_name:
         btime = time.strftime("%Y%m%d_%H%M%S")
         hostname = socket.gethostname()
         version = "%s-%s-%s" % (version, btime, hostname)
+    if firmware_name:
+        version = "%s-%s" % (firmware_name, version)
     return version + extra
 
 # Run "tool --version" for each specified tool and extract versions
