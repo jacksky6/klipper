@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parent
@@ -16,8 +17,11 @@ from klippy.extras import pn532_uart, pn532_uart_test as module
 
 
 class FakeReactor:
+    NEVER = 1.e16
+
     def __init__(self):
         self.now = 0.
+        self.timers = []
 
     def monotonic(self):
         return self.now
@@ -27,6 +31,30 @@ class FakeReactor:
 
     def mutex(self):
         return contextlib.nullcontext()
+
+    def register_timer(self, callback, waketime=NEVER):
+        timer = SimpleNamespace(callback=callback, waketime=waketime,
+                                running=False)
+        self.timers.append(timer)
+        return timer
+
+    def update_timer(self, timer, waketime):
+        # Klipper ignores update_timer while the callback is suspended in I/O.
+        if not timer.running:
+            timer.waketime = waketime
+
+    def run_next_timer(self):
+        timer = min(self.timers, key=lambda t: t.waketime)
+        if timer.waketime == self.NEVER:
+            return False
+        self.now = max(self.now, timer.waketime)
+        timer.waketime = self.NEVER
+        timer.running = True
+        try:
+            timer.waketime = timer.callback(self.now)
+        finally:
+            timer.running = False
+        return True
 
 
 class FakeTransport:
@@ -123,9 +151,13 @@ class FakeTransport:
 class FakeGcode:
     def __init__(self):
         self.commands = {}
+        self.output = []
 
     def register_command(self, name, callback, desc=None):
         self.commands[name] = callback
+
+    def respond_info(self, message):
+        self.output.append(message)
 
 
 class FakePrinter:
@@ -226,6 +258,174 @@ class PluginTests(unittest.TestCase):
         command = FakeCommand(**params)
         self.config.printer.gcode.commands["NFC_UART_TEST"](command)
         return command.output
+
+    def test_data_loop_defaults_to_three_seconds_and_keeps_reading(self):
+        port, _ = self.set_card('{"spool_id":123}')
+        output = self.run_command(ACTION="DATA", PORT="1", LOOP="1")
+        self.assertIn("DATA loop started | interval=3 s", output[0])
+        self.assertFalse(port.writes)  # The start command returns before I/O.
+        reactor = self.config.printer.reactor
+        self.assertTrue(reactor.run_next_timer())
+        self.assertIn("spool_id=123", '\n'.join(self.config.printer.gcode.output))
+        self.assertEqual(self.plugin.loop_timer.waketime, reactor.now + 3.)
+        pages = list(port.read_pages)
+        self.assertTrue(reactor.run_next_timer())
+        self.assertEqual(port.read_pages, pages + pages)
+        self.assertFalse(port.target_selected)
+        self.assertEqual(port.writes[-1],
+                         module.make_frame(b"\x32\x01\x00"))
+        self.assertTrue(self.plugin.get_status(0)["ports"]["port1"]["loop"])
+
+    def test_loop_read_only_selection_and_separate_intervals(self):
+        self.ports[0].tag = True
+        self.ports[2].tag = True
+        self.run_command(ACTION="READ", PORT="1", LOOP="1", INTERVAL="5")
+        self.run_command(ACTION="READ", PORT="3", LOOP="1", INTERVAL="2")
+        reactor = self.config.printer.reactor
+        reactor.run_next_timer()
+        before = [len(port.writes) for port in self.ports]
+        self.assertFalse(self.ports[1].writes or self.ports[3].writes)
+        reactor.run_next_timer()
+        self.assertEqual(len(self.ports[0].writes), before[0])
+        self.assertGreater(len(self.ports[2].writes), before[2])
+        self.assertFalse(any(port.read_pages for port in self.ports))
+        self.assertEqual(len(reactor.timers), 1)
+
+    def test_loop_waits_full_interval_after_slow_read_without_catching_up(self):
+        reader = self.plugin.readers[0]
+        original = reader.scan
+
+        def slow_scan(*args, **kwargs):
+            result = original(*args, **kwargs)
+            reader._pause(5.)
+            return result
+
+        reader.scan = slow_scan
+        self.run_command(ACTION="DATA", PORT="1", LOOP="1", INTERVAL="3")
+        reactor = self.config.printer.reactor
+        reactor.run_next_timer()
+        self.assertGreater(reactor.now, 5.)
+        self.assertEqual(self.plugin.loop_timer.waketime, reactor.now + 3.)
+
+    def test_loop_stop_selected_then_all_is_idempotent_without_io(self):
+        self.run_command(ACTION="DATA", LOOP="1")
+        self.run_command(PORT="1,3", LOOP="0")
+        states = self.plugin.get_status(0)["ports"]
+        self.assertEqual([states['port%d' % i]['loop'] for i in range(1, 5)],
+                         [False, True, False, True])
+        self.run_command(PORT="ALL", LOOP="0")
+        self.run_command(PORT="ALL", LOOP="0")
+        self.assertFalse(self.config.printer.reactor.run_next_timer())
+        self.assertFalse(any(port.writes for port in self.ports))
+
+    def test_loop_stop_during_scan_allows_cleanup_without_rescheduling(self):
+        self.run_command(ACTION="DATA", PORT="1,2", LOOP="1")
+        reactor = self.config.printer.reactor
+        original = reactor.pause
+
+        def stop_during_io(waketime):
+            reactor.pause = original
+            self.run_command(LOOP="0")
+            original(waketime)
+
+        reactor.pause = stop_during_io
+        reactor.run_next_timer()
+        self.assertEqual(self.ports[0].writes[-1],
+                         module.make_frame(b"\x32\x01\x00"))
+        self.assertFalse(self.ports[1].writes)
+        self.assertFalse(reactor.run_next_timer())
+
+    def test_loop_restart_during_scan_keeps_new_settings_without_extra_timer(self):
+        self.run_command(ACTION="DATA", PORT="1", LOOP="1")
+        reactor = self.config.printer.reactor
+        original = reactor.pause
+
+        def restart_during_io(waketime):
+            reactor.pause = original
+            self.run_command(ACTION="READ", PORT="1", LOOP="1", INTERVAL="5")
+            original(waketime)
+
+        reactor.pause = restart_during_io
+        reactor.run_next_timer()
+        self.assertLessEqual(self.plugin.loop_timer.waketime, reactor.now)
+        reactor.run_next_timer()
+        self.assertEqual(self.plugin.loop_timer.waketime, reactor.now + 5.)
+        state = self.plugin.get_status(0)["ports"]["port1"]
+        self.assertEqual((state['loop_action'], state['loop_interval']),
+                         ('READ', 5.))
+        self.assertEqual(len(reactor.timers), 1)
+
+    def test_loop_failure_does_not_block_other_ports_and_recovers_next_period(self):
+        self.ports[0].fail_opcode = 0x02
+        self.set_card('{"spool_id":123}', port=1)
+        self.run_command(ACTION="DATA", PORT="1,2", LOOP="1")
+        reactor = self.config.printer.reactor
+        with self.assertLogs(module.LOG, level='WARNING'):
+            reactor.run_next_timer()
+        self.assertEqual(len(self.ports[0].writes), 1)
+        self.assertEqual(self.plugin.readers[1].last_data['spool_ids'], ['123'])
+        self.assertFalse(self.plugin.readers[0].initialized)
+        self.ports[0].fail_opcode = None
+        reactor.run_next_timer()
+        self.assertTrue(self.plugin.readers[0].initialized)
+        self.assertEqual(self.ports[0].rx_gain_profile, 0x39)
+
+    def test_loop_timeout_and_one_shot_commands_coexist(self):
+        self.ports[0].scan_timeout = True
+        self.run_command(ACTION="READ", PORT="1", LOOP="1", TIMEOUT="0.2")
+        reactor = self.config.printer.reactor
+        reactor.run_next_timer()
+        self.assertGreaterEqual(reactor.now, .2)
+        self.assertEqual(self.plugin.readers[0].last_result, 'no tag')
+        self.run_command(ACTION="VERSION", PORT="1")
+        self.assertTrue(self.plugin.get_status(0)['ports']['port1']['loop'])
+        reactor.run_next_timer()
+        self.assertEqual(self.plugin.readers[0].last_result, 'no tag')
+
+    def test_loop_status_does_not_read_or_modify_schedule(self):
+        self.run_command(ACTION="DATA", PORT="1", LOOP="1", INTERVAL="4")
+        before = self.plugin.loop_timer.waketime
+        output = self.run_command(ACTION="STATUS", PORT="1,2")
+        self.assertIn('loop=DATA | interval=4.0', output[0])
+        self.assertIn('loop=off', output[1])
+        self.assertEqual(self.plugin.loop_timer.waketime, before)
+        self.assertFalse(any(port.writes for port in self.ports))
+
+    def test_loop_invalid_arguments_do_not_start_or_send(self):
+        for params in ({'LOOP': '-1'}, {'LOOP': '2'}, {'LOOP': '1'},
+                       {'LOOP': '1', 'ACTION': 'INIT'},
+                       {'LOOP': '1', 'ACTION': 'DATA', 'PORT': '5'},
+                       {'LOOP': '1', 'ACTION': 'DATA', 'INTERVAL': '0'},
+                       {'LOOP': '1', 'ACTION': 'DATA', 'INTERVAL': 'nan'},
+                       {'LOOP': '1', 'ACTION': 'DATA', 'INTERVAL': 'inf'},
+                       {'LOOP': '1', 'ACTION': 'DATA', 'TIMEOUT': 'nan'}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                self.run_command(**params)
+        self.assertFalse(self.config.printer.reactor.run_next_timer())
+        self.assertFalse(any(port.writes for port in self.ports))
+
+    def test_loop_shutdown_and_disconnect_cancel_all_pending_reads(self):
+        for event in ('klippy:shutdown', 'klippy:disconnect'):
+            with self.subTest(event=event):
+                self.run_command(ACTION="DATA", LOOP="1")
+                self.config.printer.events[event]()
+                self.assertFalse(self.config.printer.reactor.run_next_timer())
+                self.assertFalse(any(port.writes for port in self.ports))
+
+    def test_loop_uses_native_gcode_parser_and_background_output(self):
+        self.set_card('{"spool_id":123}')
+        dispatch = gcode.GCodeDispatch(self.config.printer)
+        self.config.printer.gcode = dispatch
+        plugin = module.load_config(self.config)
+        output = []
+        dispatch.register_output_handler(output.append)
+        dispatch._handle_ready()
+        dispatch.run_script_from_command('NFC_UART_TEST ACTION=DATA PORT=1 LOOP=1')
+        self.config.printer.reactor.run_next_timer()
+        self.assertTrue(any('spool_id=123' in line for line in output))
+        dispatch.run_script_from_command('NFC_UART_TEST PORT=1 LOOP=0')
+        self.assertFalse(plugin.get_status(0)['ports']['port1']['loop'])
+        self.assertFalse(self.config.printer.reactor.run_next_timer())
 
     def set_card(self, text, port=0, capacity=496):
         transport = self.ports[port]

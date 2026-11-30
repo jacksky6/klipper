@@ -394,13 +394,18 @@ class PN532UartTest:
             transport = printer.load_object(config, section)
             self.readers.append(Reader(transport, self.reactor, name, debug,
                                        rx_gain))
-        printer.lookup_object("gcode").register_command(
+        self.gcode = printer.lookup_object("gcode")
+        self.loops = {}
+        self.loop_timer = self.reactor.register_timer(self._poll)
+        self.gcode.register_command(
             "NFC_UART_TEST", self.cmd_NFC_UART_TEST,
             desc="Initialize or read configured PN532 UART test readers")
         printer.register_event_handler("klippy:shutdown", self._shutdown)
         printer.register_event_handler("klippy:disconnect", self._shutdown)
 
     def _shutdown(self):
+        self.loops.clear()
+        self.reactor.update_timer(self.loop_timer, self.reactor.NEVER)
         for reader in self.readers:
             reader.initialized = False
             reader.last_data = None
@@ -417,10 +422,21 @@ class PN532UartTest:
         return sorted({int(port) - 1 for port in ports})
 
     def cmd_NFC_UART_TEST(self, gcmd):
+        loop = gcmd.get_int("LOOP", None, minval=0, maxval=1)
         action = gcmd.get("ACTION", "STATUS").strip().upper()
         if action not in ("INIT", "READ", "DATA", "VERSION", "STATUS", "GAIN"):
             raise gcmd.error("ACTION must be INIT, READ, DATA, VERSION, "
                              "STATUS or GAIN")
+        ports = self._ports(gcmd)
+        if loop == 0:
+            # Do not wait for the I/O lock: an in-flight scan finishes its
+            # target/RF cleanup, but no further loop reads are scheduled.
+            for index in ports:
+                self.loops.pop(index, None)
+                gcmd.respond_info("PN532 port %d [%s] | loop stopped" % (
+                    index + 1, self.readers[index].name))
+            self.reactor.update_timer(self.loop_timer, self._next_poll())
+            return
         timeout = 1.0
         gain = None
         if action in ("READ", "DATA"):
@@ -431,43 +447,83 @@ class PN532UartTest:
             gain = gcmd.get_int("RX_GAIN", None, minval=0)
             if gain not in RX_GAIN_VALUES:
                 raise gcmd.error("GAIN requires RX_GAIN=0,18,23,33,38,43,48")
-        ports = self._ports(gcmd)
+        if loop == 1:
+            if action not in ("READ", "DATA"):
+                raise gcmd.error("LOOP=1 requires ACTION=READ or DATA")
+            interval = gcmd.get_float("INTERVAL", 3.0, minval=.1)
+            if not math.isfinite(interval):
+                raise gcmd.error("INTERVAL must be finite")
+            for index in ports:
+                self.loops[index] = {"action": action, "timeout": timeout,
+                                     "interval": interval,
+                                     "next": self.reactor.monotonic()}
+                gcmd.respond_info(
+                    "PN532 port %d [%s] | %s loop started | interval=%g s"
+                    % (index + 1, self.readers[index].name, action, interval))
+            self.reactor.update_timer(self.loop_timer, self._next_poll())
+            return
         with self.lock:
             for index in ports:
-                reader = self.readers[index]
-                identity = "PN532 port %d [%s]" % (index + 1, reader.name)
-                if action == "STATUS":
-                    gcmd.respond_info(
-                        "%s | initialized=%s | rx_gain=%s | last=%s | error=%s"
-                        % (identity, reader.initialized, reader.rx_gain,
-                           reader.last_result, reader.last_error or "none"))
+                self._run_reader(gcmd, index, action, timeout, gain)
+
+    def _next_poll(self):
+        return min((loop["next"] for loop in self.loops.values()),
+                   default=self.reactor.NEVER)
+
+    def _poll(self, eventtime):
+        # One timer and the same lock as one-shot commands serialize all RF
+        # operations, even when a bridge request yields to the reactor.
+        for index, loop in sorted(self.loops.items()):
+            if loop["next"] > self.reactor.monotonic():
+                continue
+            with self.lock:
+                if self.loops.get(index) is not loop:
                     continue
-                try:
-                    if action == "INIT":
-                        result = reader.init()
-                    elif action in ("READ", "DATA"):
-                        result = reader.scan(timeout, read_data=action == "DATA")
-                    elif action == "GAIN":
-                        if gain and not reader.initialized:
-                            reader.init()
-                        result = reader.set_rx_gain(gain)
-                    else:
-                        result = reader.version()
-                except (TestError, TagDataError) as error:
-                    if isinstance(error, TestError):
-                        reader.initialized = False
-                    reader.last_error = str(error)
-                    message = "%s | %s failed | %s" % (
-                        identity, action, error)
-                    LOG.warning(message)
-                    gcmd.respond_info("WARNING: " + message)
-                    continue
-                reader.last_error = ""
-                reader.last_result = result
-                LOG.info("%s | %s | %s", identity, action, result)
-                gcmd.respond_info("%s | %s" % (identity, result))
-                if action == "DATA" and reader.last_data is not None:
-                    self._respond_data(gcmd, identity, reader.last_data)
+                self._run_reader(self.gcode, index, loop["action"],
+                                 loop["timeout"])
+            if self.loops.get(index) is loop:
+                # Measure the interval after cleanup; never catch up missed
+                # samples or overwrite a stop/restart received during I/O.
+                loop["next"] = self.reactor.monotonic() + loop["interval"]
+        return self._next_poll()
+
+    def _run_reader(self, gcmd, index, action, timeout, gain=None):
+        reader = self.readers[index]
+        identity = "PN532 port %d [%s]" % (index + 1, reader.name)
+        if action == "STATUS":
+            loop = self.loops.get(index, {})
+            gcmd.respond_info(
+                "%s | initialized=%s | rx_gain=%s | last=%s | error=%s"
+                " | loop=%s | interval=%s"
+                % (identity, reader.initialized, reader.rx_gain,
+                   reader.last_result, reader.last_error or "none",
+                   loop.get("action", "off"), loop.get("interval", "none")))
+            return
+        try:
+            if action == "INIT":
+                result = reader.init()
+            elif action in ("READ", "DATA"):
+                result = reader.scan(timeout, read_data=action == "DATA")
+            elif action == "GAIN":
+                if gain and not reader.initialized:
+                    reader.init()
+                result = reader.set_rx_gain(gain)
+            else:
+                result = reader.version()
+        except (TestError, TagDataError) as error:
+            if isinstance(error, TestError):
+                reader.initialized = False
+            reader.last_error = str(error)
+            message = "%s | %s failed | %s" % (identity, action, error)
+            LOG.warning(message)
+            gcmd.respond_info("WARNING: " + message)
+            return
+        reader.last_error = ""
+        reader.last_result = result
+        LOG.info("%s | %s | %s", identity, action, result)
+        gcmd.respond_info("%s | %s" % (identity, result))
+        if action == "DATA" and reader.last_data is not None:
+            self._respond_data(gcmd, identity, reader.last_data)
 
     def _respond_data(self, gcmd, identity, data):
         LOG.info("%s | DATA content | %s", identity,
@@ -505,8 +561,11 @@ class PN532UartTest:
                           "rx_gain": reader.rx_gain,
                           "last_result": reader.last_result,
                           "last_error": reader.last_error,
-                          "last_data": reader.last_data}
-            for reader in self.readers}}
+                          "last_data": reader.last_data,
+                          "loop": index in self.loops,
+                          "loop_action": self.loops.get(index, {}).get("action"),
+                          "loop_interval": self.loops.get(index, {}).get("interval")}
+            for index, reader in enumerate(self.readers)}}
 
 
 def load_config(config):

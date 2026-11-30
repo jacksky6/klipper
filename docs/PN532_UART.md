@@ -108,6 +108,42 @@ the same operation automatically.
 
 ## Read and decode card contents
 
+### Periodic reading
+
+Use `LOOP=1` to start background reading and `LOOP=0` to stop it:
+
+```text
+NFC_UART_TEST ACTION=DATA PORT=1 LOOP=1
+NFC_UART_TEST ACTION=READ PORT=2 LOOP=1 INTERVAL=5
+NFC_UART_TEST ACTION=DATA PORT=1 LOOP=0
+NFC_UART_TEST ACTION=DATA PORT=ALL LOOP=0
+NFC_UART_TEST ACTION=STATUS PORT=ALL
+```
+
+Starting a loop requires an explicit `ACTION=DATA` (contents and decoding)
+or `ACTION=READ` (UID only). Omitting `LOOP` preserves the one-shot commands.
+`INTERVAL` defaults to **3 seconds**, measured from the end of each read,
+including RF cleanup. It accepts finite values of at least 0.1 seconds.
+`TIMEOUT` keeps its existing meaning as the card-search response window;
+it does not set the loop interval.
+
+The start command returns immediately and schedules the first read without
+an extra interval delay. Each port has its own settings; starting again
+updates those settings without adding a second loop. `PORT=ALL` or a list
+enables several readers, serviced sequentially with RF off between scans.
+Results, including repeated reads of a card left in place, appear in the
+Fluidd terminal and log. No-tag responses and read errors leave the loop
+enabled; a communication failure is retried at the next scheduled read,
+with automatic initialization when needed.
+
+Stopping affects the selected ports regardless of their loop action. A read
+already in progress finishes its bounded operation and target/RF cleanup;
+no later read is scheduled for that stopped loop. Status reports each port's
+loop action and interval. Shutdown, disconnect, or restart clears all loops;
+they do not start from configuration. Stop loops before UART loopback tests.
+
+### Single read
+
 `READ` remains a UID-only scan. `DATA` selects one tag and reads its NDEF
 content before releasing that same target and turning RF off:
 
@@ -337,6 +373,15 @@ Coverage includes 23 dB on automatic DATA initialization, profile retention
 across later scans, per-reader/global precedence including explicit zero,
 actual Klipper option-access tracking, invalid settings, and temporary
 overrides surviving recovery while restart reloads configured defaults.
+
+Periodic reading adds twelve cases, bringing the suite to **92 tests**.
+They cover explicit read actions, the default three-second delay, per-port
+intervals and selection, completion-based scheduling, repeated card reads,
+stop/restart during suspended I/O, failure recovery, one-shot coexistence,
+status, invalid input, shutdown/disconnect, and native G-code output.
+Separate checks on printer 140 used its real Klipper reactor/greenlets
+with simulated UART to verify stop during a scan and serialization with a
+one-shot command. These checks do not constitute hardware loop testing.
 
 The content-read addition brings the suite to 56 tests. New coverage
 includes the native Klipper G-code parser, target lifetime across page
