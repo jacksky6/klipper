@@ -8,12 +8,14 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
-# Install alongside pn532_uart.py in the running Klipper's klippy/extras/.
+# Install alongside pn532_uart.py and pn532_ndef.py in Klipper's klippy/extras/.
 # See config/sample-pn532-uart-test.cfg and docs/PN532_UART.md.
+import json
 import logging
 import math
 
 from .pn532_uart import Pn532UartError
+from .pn532_ndef import TagDataError, locate_ndef, decode_ndef
 
 
 ACK = bytes.fromhex("00 00 ff 00 ff 00")
@@ -86,6 +88,7 @@ class Reader:
         self.initialized = False
         self.last_result = "not initialized"
         self.last_error = ""
+        self.last_data = None
 
     def _pause(self, seconds):
         self.reactor.pause(self.reactor.monotonic() + seconds)
@@ -184,6 +187,7 @@ class Reader:
 
     def init(self):
         self.initialized = False
+        self.last_data = None
         version = self.version()
         self._command("SAMConfiguration", b"\x14\x01\x00\x00", wake=True)
         # Let the chip keep searching like the standard HSU polling flow.
@@ -195,54 +199,142 @@ class Reader:
         self.initialized = True
         return version + " | initialized"
 
-    def _abort_scan(self):
+    def _abort_command(self):
         self._write(ACK)
         self._pause(.020)
         self._clear()
 
-    def scan(self, timeout=1.0):
+    def scan(self, timeout=1.0, read_data=False):
+        self.last_data = None
         if not self.initialized:
             self.init()
         try:
             self._command("RFConfiguration(field on)", b"\x32\x01\x01")
             self._pause(.010)
-            result = self._scan_target(timeout)
-        except TestError:
+            result, card_data = self._scan_target(timeout, read_data)
+        except (TestError, TagDataError):
             try:
                 self._field_off()
             except TestError as error:
+                self.initialized = False
                 LOG.warning("PN532 [%s] field-off cleanup: %s",
                             self.name, error)
             raise
         self._field_off()
+        self.last_data = card_data
         return result
 
-    def _scan_target(self, timeout):
+    def _scan_target(self, timeout, read_data):
         try:
             data = self._command("InListPassiveTarget", b"\x4a\x01\x00",
                                  timeout, allow_response_timeout=True)
         except TestError:
             try:
-                self._abort_scan()
+                self._abort_command()
             except TestError as error:
                 LOG.warning("PN532 [%s] scan abort: %s", self.name, error)
             raise
         if data is None:
-            self._abort_scan()
-            return "no tag"
+            self._abort_command()
+            return "no tag", None
         if data == b"\x00":
-            return "no tag"
+            return "no tag", None
         if (len(data) < 6 or data[0] != 1 or data[5] not in (4, 7, 10)
                 or len(data) < 6 + data[5]):
             raise TestError("InListPassiveTarget: invalid target data "
                             + data.hex(" "))
         uid = data[6:6 + data[5]].hex(":").upper()
-        release = self._command("InRelease", bytes([0x52, data[1]]))
+        description = "UID %s | ATQA %s | SAK %02X" % (
+            uid, data[2:4].hex().upper(), data[4])
+        try:
+            card_data = self._read_ntag(data) if read_data else None
+        except (TestError, TagDataError):
+            try:
+                self._release_target(data[1])
+            except TestError as error:
+                self.initialized = False
+                LOG.warning("PN532 [%s] target cleanup: %s", self.name, error)
+            raise
+        self._release_target(data[1])
+        if card_data is not None:
+            description += " | NDEF bytes=%d | records=%d" % (
+                len(bytes.fromhex(card_data["ndef_hex"])),
+                len(card_data["records"]))
+        return description, card_data
+
+    def _release_target(self, target):
+        release = self._command("InRelease", bytes([0x52, target]))
         if release != b"\x00":
             raise TestError("InRelease: unexpected status "
                             + release.hex(" "))
-        return "UID %s | ATQA %s | SAK %02X" % (
-            uid, data[2:4].hex().upper(), data[4])
+
+    def _read_type2_block(self, target, page, deadline):
+        remaining = deadline - self.reactor.monotonic()
+        if remaining <= 0:
+            raise TestError("Type 2 content read exceeded 10 seconds")
+        # NTAG READ (30h) returns four pages / sixteen bytes. No writes.
+        try:
+            reply = self._command("InDataExchange(page %d)" % page,
+                                  bytes([0x40, target, 0x30, page]),
+                                  min(.35, remaining))
+        except TestError:
+            # A timed-out exchange can still be running on the chip. Abort
+            # it before InRelease / field-off, just as for passive scans.
+            try:
+                self._abort_command()
+            except TestError as error:
+                LOG.warning("PN532 [%s] read abort: %s", self.name, error)
+            raise
+        if not reply or reply[0] != 0:
+            raise TestError("Type 2 page %d: PN532 status %s" % (
+                page, "missing" if not reply else "0x%02X" % reply[0]))
+        if len(reply) != 17:
+            raise TestError("Type 2 page %d: expected 16 bytes, received %d"
+                            % (page, len(reply) - 1))
+        LOG.info("PN532 [%s] Type2 page %d: %s",
+                 self.name, page, reply[1:].hex(" "))
+        return reply[1:]
+
+    def _read_ntag(self, target):
+        if target[4] != 0:
+            raise TagDataError("DATA supports NTAG / Type 2 tags with SAK 00")
+        deadline = self.reactor.monotonic() + 10.
+        cc = self._read_type2_block(target[1], 3, deadline)[:4]
+        capacity = cc[2] * 8
+        # This diagnostic supports the one-sector NTAG213/215/216 layout.
+        if (cc[0] != 0xe1 or cc[1] >> 4 != 1 or cc[3] >> 4 != 0
+                or not 16 <= capacity <= 872):
+            raise TagDataError("Unsupported Type 2 Capability Container: "
+                               + cc.hex(" "))
+        memory = bytearray()
+        while True:
+            # Overlap the final block if necessary; don't read past the
+            # advertised data area into lock/configuration pages.
+            start = min(len(memory), capacity - 16)
+            block = self._read_type2_block(target[1], 4 + start // 4, deadline)
+            memory.extend(block[len(memory) - start:])
+            try:
+                extent = locate_ndef(memory, capacity)
+            except TagDataError:
+                LOG.warning("PN532 [%s] Type2 raw user bytes: %s",
+                            self.name, memory.hex(" "))
+                raise
+            if extent is not None:
+                offset, length = extent
+                if len(memory) >= offset + length:
+                    break
+        message = bytes(memory[offset:offset + length])
+        # Keep decoding strict: no accepting a partial read or extracting
+        # JSON-looking fragments from corrupt/binary data.
+        records = decode_ndef(message)
+        return {"uid": target[6:6 + target[5]].hex(":").upper(),
+                "atqa": target[2:4].hex().upper(), "sak": "%02X" % target[4],
+                "cc": cc.hex(), "capacity": capacity,
+                "raw_hex": memory.hex(), "ndef_hex": message.hex(),
+                "records": records,
+                "spool_ids": list(dict.fromkeys(
+                    record["spool_id"] for record in records
+                    if "spool_id" in record))}
 
 
 class PN532UartTest:
@@ -275,6 +367,7 @@ class PN532UartTest:
     def _shutdown(self):
         for reader in self.readers:
             reader.initialized = False
+            reader.last_data = None
 
     def _ports(self, gcmd):
         selection = gcmd.get("PORT", "ALL").strip().upper()
@@ -289,11 +382,12 @@ class PN532UartTest:
 
     def cmd_NFC_UART_TEST(self, gcmd):
         action = gcmd.get("ACTION", "STATUS").strip().upper()
-        if action not in ("INIT", "READ", "VERSION", "STATUS", "GAIN"):
-            raise gcmd.error("ACTION must be INIT, READ, VERSION, STATUS or GAIN")
+        if action not in ("INIT", "READ", "DATA", "VERSION", "STATUS", "GAIN"):
+            raise gcmd.error("ACTION must be INIT, READ, DATA, VERSION, "
+                             "STATUS or GAIN")
         timeout = 1.0
         gain = None
-        if action == "READ":
+        if action in ("READ", "DATA"):
             timeout = gcmd.get_float("TIMEOUT", 1.0, minval=.05, maxval=10.)
             if not math.isfinite(timeout):
                 raise gcmd.error("TIMEOUT must be finite")
@@ -315,16 +409,17 @@ class PN532UartTest:
                 try:
                     if action == "INIT":
                         result = reader.init()
-                    elif action == "READ":
-                        result = reader.scan(timeout)
+                    elif action in ("READ", "DATA"):
+                        result = reader.scan(timeout, read_data=action == "DATA")
                     elif action == "GAIN":
                         if gain and not reader.initialized:
                             reader.init()
                         result = reader.set_rx_gain(gain)
                     else:
                         result = reader.version()
-                except TestError as error:
-                    reader.initialized = False
+                except (TestError, TagDataError) as error:
+                    if isinstance(error, TestError):
+                        reader.initialized = False
                     reader.last_error = str(error)
                     message = "%s | %s failed | %s" % (
                         identity, action, error)
@@ -335,13 +430,34 @@ class PN532UartTest:
                 reader.last_result = result
                 LOG.info("%s | %s | %s", identity, action, result)
                 gcmd.respond_info("%s | %s" % (identity, result))
+                if action == "DATA" and reader.last_data is not None:
+                    self._respond_data(gcmd, identity, reader.last_data)
+
+    def _respond_data(self, gcmd, identity, data):
+        LOG.info("%s | DATA content | %s", identity,
+                 json.dumps(data, ensure_ascii=False))
+        gcmd.respond_info("%s | CC %s | capacity=%d bytes" % (
+            identity, data["cc"].upper(), data["capacity"]))
+        for index, record in enumerate(data["records"], 1):
+            label = "%s | Record %d [%s]" % (identity, index, record["type"])
+            if "json" in record:
+                content = json.dumps(record["json"], ensure_ascii=False, indent=2)
+                gcmd.respond_info(label + " JSON:\n" + content)
+            elif "text" in record:
+                gcmd.respond_info(label + " text: " + json.dumps(
+                    record["text"], ensure_ascii=False))
+            else:
+                gcmd.respond_info(label + " hex: " + record["payload_hex"])
+        for spool in data["spool_ids"]:
+            gcmd.respond_info("%s | spool_id=%s (display only)" % (identity, spool))
 
     def get_status(self, eventtime):
         return {"ports": {
             reader.name: {"initialized": reader.initialized,
                           "rx_gain": reader.rx_gain,
                           "last_result": reader.last_result,
-                          "last_error": reader.last_error}
+                          "last_error": reader.last_error,
+                          "last_data": reader.last_data}
             for reader in self.readers}}
 
 

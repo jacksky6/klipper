@@ -11,18 +11,21 @@ can deliver the same source that was tested:
 
 * `klippy/extras/pn532_uart.py`: host transport and `NFC_UART_LOOPBACK`.
 * `klippy/extras/pn532_uart_test.py`: `NFC_UART_TEST` and PN532 frame handling.
+* `klippy/extras/pn532_ndef.py`: Type 2 TLV and NDEF content decoding.
 * `config/sample-pn532-uart-test.cfg`: example MCU and four-port configuration.
 * `test/test_pn532_uart.py`: host transport tests.
 * `test/test_pn532_uart_test.py`: diagnostic plugin regression tests.
+* `test/test_pn532_ndef.py`: transport-independent content parser tests.
 
 On printer 140, the build checkout and running Klipper checkout are
-different. After updating the build checkout, copy both modules:
+different. After updating the build checkout, copy all three modules:
 
 ```sh
 cd ~/pn532-uart-klipper/klipper
 git pull --ff-only
 cp klippy/extras/pn532_uart.py ~/klipper/klippy/extras/pn532_uart.py
 cp klippy/extras/pn532_uart_test.py ~/klipper/klippy/extras/pn532_uart_test.py
+cp klippy/extras/pn532_ndef.py ~/klipper/klippy/extras/pn532_ndef.py
 ```
 
 For a first installation, adapt the sample configuration with the board's
@@ -44,6 +47,7 @@ NFC_UART_TEST ACTION=VERSION PORT=1
 NFC_UART_TEST ACTION=INIT PORT=1
 NFC_UART_TEST ACTION=READ PORT=1
 NFC_UART_TEST ACTION=READ PORT=1 TIMEOUT=2
+NFC_UART_TEST ACTION=DATA PORT=1 TIMEOUT=2
 NFC_UART_TEST ACTION=GAIN PORT=1 RX_GAIN=48
 NFC_UART_TEST ACTION=STATUS PORT=ALL
 ```
@@ -53,6 +57,57 @@ separated list or `ALL` selects multiple readers. There is no PN532 I/O
 while loading the configuration. An unsuccessful operation reports a
 warning, invalidates that reader's software readiness, and does not retry
 the same operation automatically.
+
+## Read and decode card contents
+
+`READ` remains a UID-only scan. `DATA` selects one tag and reads its NDEF
+content before releasing that same target and turning RF off:
+
+```text
+NFC_UART_TEST ACTION=DATA PORT=1 TIMEOUT=2
+NFC_UART_TEST ACTION=DATA PORT=1,3
+NFC_UART_TEST ACTION=DATA PORT=ALL
+```
+
+This initial implementation supports unencrypted NTAG213/215/216-style
+Type 2 NDEF tags (SAK `00`) in the first memory sector. It reads the
+Capability Container (CC) on page 3, checks the mapping version and read
+access, and bounds every subsequent read by the advertised data area
+(at most 872 bytes). The NDEF TLV's declared length determines when to
+stop; a payload containing `FE` is not mistaken for a Terminator TLV.
+An overlapping final sixteen-byte READ avoids crossing the data-area end.
+
+The decoder supports UTF-8 / UTF-16 NDEF Text records, `text/plain`, and
+`application/json`. JSON is displayed with its original fields. A positive
+integer `spool_id`, `spool`, or `filament` value in a JSON object, including
+nested objects/lists, is displayed as `spool_id=... (display only)`.
+Unknown record payloads are displayed as hex. This diagnostic does not
+write to tags or dispatch Happy Hare / Spoolman commands. It does not
+implement MIFARE Classic authentication, encrypted tags, sector selection,
+chunked NDEF records, or proprietary binary filament formats.
+
+`TIMEOUT` controls only the initial card-search response window, as for
+`READ`. The subsequent content phase has a separate ten-second budget and
+a bounded response timeout per block. Each page command is attempted once;
+there is no hidden page retry or switching to another card mid-read.
+Failed exchanges are aborted before target release and RF-off cleanup.
+
+Malformed/truncated NDEF data and unsupported cards produce a warning
+without treating an otherwise responsive PN532 as uninitialized. UART,
+PN532 exchange, and cleanup errors invalidate readiness. Partial content
+is never published as a completed card read. `last_data` is cleared before
+each scan, initialization, and shutdown; a successful `DATA` exposes the
+UID, CC, capacity, raw bytes, NDEF records and spool IDs through
+`printer["pn532_uart_test"].ports.<name>.last_data` in object status.
+Per-block data and the successful decoded result are recorded in
+`klippy.log`; `debug: True` additionally records the complete UART frames.
+
+Reference: the NTAG READ / InDataExchange sequence and nested spool-ID
+lookup were compared with the user's standalone I2C `pn532.py`. That
+module's I2C transport, blocking sleeps, automatic polling, permissive
+byte decoding and automatic `MMU_GATE_MAP` dispatch are not reused here.
+The content parser is separate from the UART transport, which remains
+unchanged; no MCU rebuild or flash is required for this feature.
 
 ## Bounded reads and receiver gain
 
@@ -159,7 +214,7 @@ frame parser and command code, without restarting the running Klipper.
 From the repository root:
 
 ```sh
-python3 -m unittest discover -s test -p 'test_pn532_uart*.py' -v
+python3 -m unittest discover -s test -p 'test_pn532*.py' -v
 ```
 
 The diagnostic fake reproduces the observed pre-SAM behavior by ignoring
@@ -168,3 +223,11 @@ initialization writes, the single-request size limit, failure/recovery,
 ordinary scan framing, and the existing multi-reader/error handling.
 The fake also models the PN532's analog profile reload during passive
 activation, so an idle-only gain register write fails the regression.
+
+The content-read addition brings the suite to 56 tests. New coverage
+includes the native Klipper G-code parser, target lifetime across page
+reads, extended NDEF lengths beyond 256 bytes, the NTAG216 capacity end,
+strict text decoding, JSON/spool-ID parsing, partial failures, bounded
+content time and abort-before-cleanup on an exchange timeout. These are
+software regressions; actual content from the CAN-connected card still
+needs the `DATA` hardware test after reloading the updated modules.

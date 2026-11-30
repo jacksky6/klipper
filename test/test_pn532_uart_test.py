@@ -1,5 +1,6 @@
 import configparser
 import contextlib
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -41,6 +42,13 @@ class FakeTransport:
         self.sam_configured = False
         self.rx_gain_register = None
         self.rx_gain_profile = None
+        self.memory = bytearray(1024)
+        self.memory[12:16] = bytes.fromhex("e1 10 3e 00")
+        self.read_pages = []
+        self.fail_page = None
+        self.short_page = None
+        self.timeout_page = None
+        self.target_selected = False
 
     def clear_rx(self):
         self.buffer.clear()
@@ -65,6 +73,20 @@ class FakeTransport:
             # Real PN532 firmware loads the Type A analog profile on activation.
             self.rx_gain_register = (
                 self.rx_gain_profile if self.rx_gain_profile is not None else 0x59)
+            self.target_selected = self.tag
+        page_reply = b""
+        if opcode == 0x40:
+            assert self.target_selected, "Target released before content read"
+            assert frame[8] == 0x30, "Only read-only Type 2 READ is allowed"
+            page = frame[9]
+            self.read_pages.append(page)
+            page_reply = b"\x00" + self.memory[page * 4:page * 4 + 16]
+            if page == self.fail_page:
+                page_reply = b"\x01"
+            if page == self.short_page:
+                page_reply = page_reply[:-1]
+        if opcode == 0x52:
+            self.target_selected = False
         if opcode == 0x32 and frame[7] == 0x0a:
             self.rx_gain_profile = frame[8]
         replies = {
@@ -74,11 +96,14 @@ class FakeTransport:
             0x4a: self.target_data if self.tag else b"\x00",
             0x52: b"\x00",
             0x08: b"",
+            0x40: page_reply,
         }
         if opcode == 0x4a and self.scan_ack_timeout:
             return
         self.buffer.extend(module.ACK)
         if opcode == 0x4a and self.scan_timeout:
+            return
+        if opcode == 0x40 and frame[9] == self.timeout_page:
             return
         data = bytes([0xd5, opcode + 1]) + replies[opcode]
         self.buffer.extend(
@@ -196,6 +221,175 @@ class PluginTests(unittest.TestCase):
         command = FakeCommand(**params)
         self.config.printer.gcode.commands["NFC_UART_TEST"](command)
         return command.output
+
+    def set_card(self, text, port=0, capacity=496):
+        transport = self.ports[port]
+        transport.tag = True
+        transport.target_data = bytes.fromhex(
+            "01 01 00 44 00 07 04 85 1f af 73 26 81")
+        transport.memory[14] = capacity // 8
+        payload = b"\x02en" + text.encode("utf-8")
+        short = len(payload) < 256
+        message = (bytes([0xd1 if short else 0xc1, 1])
+                   + (bytes([len(payload)]) if short else
+                      len(payload).to_bytes(4, "big")) + b"T" + payload)
+        tlv = (b"\x03" + (bytes([len(message)]) if len(message) < 255 else
+                          b"\xff" + len(message).to_bytes(2, "big"))
+               + message + b"\xfe")
+        transport.memory[16:16 + len(tlv)] = tlv
+        return transport, message
+
+    def test_data_reads_and_parses_json_before_releasing_card(self):
+        port, message = self.set_card('{"max_temp":"240","spool_id":"123"}')
+        output = self.run_command(ACTION="DATA", PORT="1", TIMEOUT="2")
+        text = "\n".join(output)
+        self.assertIn("UID 04:85:1F:AF:73:26:81", text)
+        self.assertIn("spool_id=123", text)
+        self.assertIn('"max_temp": "240"', text)
+        self.assertEqual(port.read_pages, [3, 4, 8, 12])
+        self.assertEqual(port.writes[-2:],
+                         [module.make_frame(b"\x52\x01"),
+                          module.make_frame(b"\x32\x01\x00")])
+        data = self.plugin.get_status(0)["ports"]["port1"]["last_data"]
+        self.assertEqual(data["capacity"], 496)
+        self.assertEqual(bytes.fromhex(data["ndef_hex"]), message)
+        self.assertEqual(data["spool_ids"], ["123"])
+        self.assertEqual(data["records"][0]["json"]["max_temp"], "240")
+
+    def test_data_extends_beyond_old_256_byte_window(self):
+        text = json.dumps({"note": "x" * 305, "spool_id": 123})
+        port, message = self.set_card(text)
+        output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("spool_id=123", "\n".join(output))
+        self.assertGreater(port.read_pages[-1], 67)
+        self.assertEqual(self.plugin.readers[0].last_data["ndef_hex"],
+                         message.hex())
+
+    def test_data_no_tag_does_not_read_pages_or_keep_old_content(self):
+        port, _ = self.set_card('{"spool_id":123}')
+        self.run_command(ACTION="DATA", PORT="1")
+        port.tag = False
+        port.read_pages.clear()
+        output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("no tag", output[0])
+        self.assertFalse(port.read_pages)
+        self.assertIsNone(self.plugin.readers[0].last_data)
+
+    def test_data_rejects_non_type2_card_and_releases_it(self):
+        self.ports[0].tag = True  # Default fake has MIFARE Classic SAK 08.
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("Type 2", output[0])
+        self.assertFalse(self.ports[0].read_pages)
+        self.assertFalse(self.ports[0].target_selected)
+        self.assertTrue(self.plugin.readers[0].initialized)
+
+    def test_data_page_status_and_short_reads_do_not_publish_partial_json(self):
+        for attribute in ("fail_page", "short_page"):
+            with self.subTest(attribute=attribute):
+                port, _ = self.set_card('{"spool_id":123}')
+                setattr(port, attribute, 8)
+                with self.assertLogs(module.LOG, level="WARNING"):
+                    output = self.run_command(ACTION="DATA", PORT="1")
+                self.assertIn("DATA failed", output[0])
+                self.assertIn("page 8", output[0])
+                self.assertNotIn("spool_id=", "\n".join(output))
+                self.assertIsNone(self.plugin.readers[0].last_data)
+                self.assertFalse(self.plugin.readers[0].initialized)
+                self.assertFalse(port.target_selected)
+                self.assertEqual(port.writes[-1],
+                                 module.make_frame(b"\x32\x01\x00"))
+                setattr(port, attribute, None)
+
+    def test_data_bad_cc_and_oversize_tlv_keep_reader_ready(self):
+        for invalid in ("cc", "length"):
+            with self.subTest(invalid=invalid):
+                port, _ = self.set_card('{"spool_id":123}')
+                if invalid == "cc":
+                    port.memory[12] = 0
+                else:
+                    port.memory[16:20] = bytes.fromhex("03 ff 04 00")
+                with self.assertLogs(module.LOG, level="WARNING"):
+                    output = self.run_command(ACTION="DATA", PORT="1")
+                self.assertIn("DATA failed", output[0])
+                self.assertTrue(self.plugin.readers[0].initialized)
+                self.assertIsNone(self.plugin.readers[0].last_data)
+                self.assertFalse(port.target_selected)
+
+    def test_data_cleanup_failure_does_not_publish_result(self):
+        port, _ = self.set_card('{"spool_id":123}')
+        self.run_command(ACTION="INIT", PORT="1")
+        port.fail_opcode = 0x52
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("InRelease", output[0])
+        self.assertIsNone(self.plugin.readers[0].last_data)
+        self.assertEqual(port.writes[-1],
+                         module.make_frame(b"\x32\x01\x00"))
+
+    def test_data_page_response_timeout_aborts_before_cleanup(self):
+        port, _ = self.set_card('{"spool_id":123}')
+        port.timeout_page = 8
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("InDataExchange(page 8)", output[0])
+        self.assertIn("info timeout", output[0])
+        self.assertEqual(port.writes[-3:], [
+            module.ACK, module.make_frame(b"\x52\x01"),
+            module.make_frame(b"\x32\x01\x00")])
+        self.assertIsNone(self.plugin.readers[0].last_data)
+
+    def test_data_read_overlapping_last_block_stays_inside_cc_capacity(self):
+        # A large record fills NTAG216's 872-byte CC data area. Its final
+        # eight bytes require an overlapping READ, not a read into config.
+        text = json.dumps({"pad": "x" * 827, "spool_id": 123})
+        port, _ = self.set_card(text, capacity=872)
+        output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("spool_id=123", "\n".join(output))
+        self.assertEqual(port.read_pages[-1], 218)
+        self.assertTrue(all(page == 3 or 16 <= page * 4 <= 16 + 872 - 16
+                            for page in port.read_pages))
+
+    def test_data_total_time_is_bounded_and_no_partial_record_is_published(self):
+        self.set_card(json.dumps({"pad": "x" * 305, "spool_id": 123}))
+        reader = self.plugin.readers[0]
+        original = reader._read_type2_block
+
+        def slow_read(*args):
+            block = original(*args)
+            reader._pause(2.)
+            return block
+
+        reader._read_type2_block = slow_read
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="DATA", PORT="1")
+        self.assertIn("exceeded 10 seconds", output[0])
+        self.assertIsNone(reader.last_data)
+        self.assertFalse(self.ports[0].target_selected)
+
+    def test_data_command_runs_through_native_klipper_gcode_parser(self):
+        self.set_card('{"spool_id":123}')
+        dispatch = gcode.GCodeDispatch(self.config.printer)
+        self.config.printer.gcode = dispatch
+        plugin = module.load_config(self.config)
+        output = []
+        dispatch.register_output_handler(output.append)
+        dispatch._handle_ready()
+        dispatch.run_script_from_command(
+            "NFC_UART_TEST ACTION=DATA PORT=1 TIMEOUT=2")
+        self.assertTrue(any("spool_id=123" in line for line in output))
+        self.assertEqual(plugin.readers[0].last_data["spool_ids"], ["123"])
+
+    def test_data_all_continues_after_failed_reader(self):
+        self.ports[0].fail_opcode = 0x02
+        self.set_card('{"spool_id":123}', port=1)
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="DATA", PORT="ALL")
+        text = "\n".join(output)
+        self.assertIn("port 1 [port1] | DATA failed", text)
+        self.assertIn("port 2 [port2] | UID", text)
+        self.assertIn("spool_id=123", text)
+        self.assertIn("port 4 [port4] | no tag", text)
 
     def test_config_loads_and_registers_without_pn532_io(self):
         self.assertEqual(len(self.plugin.readers), 4)
