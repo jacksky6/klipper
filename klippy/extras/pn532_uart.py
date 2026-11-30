@@ -60,8 +60,14 @@ class Pn532Uart:
                                  % (self._oid, self._channel))
         queue = self._mcu.alloc_command_queue()
         self._cmd = self._mcu.lookup_command(QUERY, cq=queue)
-        self._mcu.register_serial_response(
-            self._handle_result, RESULT, self._oid)
+        # New Klipper takes the full response format. Older Klipper and
+        # Kalico expose register_response() and take only the message name.
+        if hasattr(self._mcu, 'register_serial_response'):
+            self._mcu.register_serial_response(
+                self._handle_result, RESULT, self._oid)
+        else:
+            self._mcu.register_response(
+                self._handle_result, RESULT.split()[0], self._oid)
 
     def _handle_result(self, params):
         # The serial callback runs outside the reactor thread.

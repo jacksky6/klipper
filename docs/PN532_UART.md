@@ -104,6 +104,39 @@ the standard `Application: Klipper` discovery response, and bridge protocol
 version 1 remain unchanged. Updating the name on a physical board requires
 flashing a newly built firmware image.
 
+## Host compatibility
+
+The bridge transport detects the MCU response-registration API, following
+the approach in Cartographer3D's platform adapters (reviewed at commit
+`7900fafb`). New Klipper uses `register_serial_response(callback, format,
+oid)`; older Klipper and Kalico use `register_response(callback, name,
+oid)`. The callback still passes results into the reactor with
+`async_complete()`, and the request sequence filter remains active.
+
+The plugin does not require matching host and firmware Git revisions.
+It requires bridge protocol version 1, 46-byte fragments, the three bridge
+commands/responses, and compatible host APIs. Stock Klipper firmware on
+the hub cannot supply those custom commands. A normal printer motherboard
+can keep its existing Klipper/Kalico firmware while the hub runs the
+dedicated image. No main Klipper/Kalico Python files need patching.
+
+The response-registration paths cover current Klipper, Klipper v0.12.0 /
+v0.13.0 and Kalico's legacy API. This is not a guarantee for every host
+release, vendor fork or future protocol change. Kalico's optional
+non-critical MCU disconnect/reconnect mode has not been implemented or
+validated for this diagnostic; use a normal MCU configuration. Probe homing
+and trigger-dispatch compatibility from Cartographer are not needed here.
+
+Reference: [Cartographer3D platform adapters](https://github.com/Cartographer3D/cartographer3d-plugin/tree/7900fafb2b555273e718a6cce920b5269e84a0ae/src/cartographer/adapters).
+
+The full PN532 suite now has 102 tests, including legacy response
+registration, modern-API precedence, request sequence filtering through
+the legacy callback, firmware protocol rejection, and firmware identity.
+Additional checks executed the actual `register_response()` methods from
+Klipper v0.12.0, v0.13.0 and Kalico main against the plugin's registration
+path. These are software compatibility checks; hardware tests on each host
+remain necessary before advertising a fully tested release matrix.
+
 ## Commands
 
 ```text

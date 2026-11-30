@@ -39,6 +39,48 @@ class TestPn532Uart(unittest.TestCase):
         self.mcu.register_serial_response.assert_called_once_with(
             self.port._handle_result, pn532_uart.RESULT, 3)
 
+    def test_legacy_klipper_and_kalico_register_response_by_message_name(self):
+        self.mcu.reset_mock()
+        del self.mcu.register_serial_response
+        self.port._build_config()
+        self.mcu.register_response.assert_called_once_with(
+            self.port._handle_result, 'pn532_uart_result', 3)
+        self.mcu.add_config_cmd.assert_called_once_with(
+            'config_pn532_uart oid=3 channel=0')
+
+    def test_modern_response_api_takes_precedence_when_both_exist(self):
+        self.mcu.register_response.assert_not_called()
+        self.mcu.register_serial_response.assert_called_once()
+
+    def test_legacy_response_completes_request_with_sequence_filtering(self):
+        self.mcu.reset_mock()
+        del self.mcu.register_serial_response
+        self.port._build_config()
+        callback = self.mcu.register_response.call_args.args[0]
+        self.port._sequence = 300
+
+        def send(values):
+            callback({'sequence': values[1] - 1, 'status': 0, 'data': b'old'})
+            self.reactor.async_complete.assert_not_called()
+            callback({'sequence': values[1], 'status': 0, 'data': b'new'})
+
+        self.cmd.send.side_effect = send
+        self.completion.wait.return_value = {
+            'sequence': 301, 'status': 0, 'data': b'new'}
+        self.assertEqual(self.port.read(), b'new')
+        self.reactor.async_complete.assert_called_once_with(
+            self.completion,
+            {'sequence': 301, 'status': 0, 'data': b'new'})
+
+    def test_legacy_api_keeps_firmware_protocol_validation(self):
+        self.mcu.reset_mock()
+        del self.mcu.register_serial_response
+        self.mcu.get_constants.return_value['PN532_UART_BRIDGE_VERSION'] = 2
+        self.port._config_error = ValueError
+        with self.assertRaisesRegex(ValueError, 'requires PN532 UART bridge'):
+            self.port._build_config()
+        self.mcu.register_response.assert_not_called()
+
     def test_loopback_runs_through_klipper_gcode_parser(self):
         printer = Mock()
         printer.get_start_args.return_value = {}
