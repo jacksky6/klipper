@@ -56,6 +56,9 @@ static void armcm_enable_irq(void (*handler)(void), int irq, int priority)
 static uint8_t configured_pins[8], configured_af[8], pin_count;
 static void gpio_peripheral(uint8_t pin, uint8_t af, uint8_t pullup)
 { configured_pins[pin_count] = pin; configured_af[pin_count++] = af; }
+#ifndef TEST_BRIDGE
+void pn532_uart_rx_wake(void) {}
+#endif
 '''
 
 HARNESS = r'''
@@ -118,28 +121,8 @@ int main(int argc, char **argv)
 class Pn532UartMappingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        compiler = shutil.which('cc') or shutil.which('gcc')
-        if compiler is None:
-            raise unittest.SkipTest('UART register tests require a native C compiler')
-        workspace = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(workspace.cleanup)
-        root = Path(workspace.name)
-        for header in ('board/armcm_boot.h', 'board/irq.h', 'command.h',
-                       'compiler.h', 'sched.h'):
-            path = root / header
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('')
-        (root / 'internal.h').write_text(HARDWARE)
-        driver = (REPO / 'src/stm32/pn532_uart.c').read_text()
-        source = root / 'driver_test.c'
-        source.write_text(driver + HARNESS)
-        cls.binary = root / 'driver_test.exe'
-        result = subprocess.run(
-            [compiler, '-std=gnu11', '-Wno-pointer-to-int-cast',
-             '-I', str(root), '-I', str(REPO / 'src'), str(source),
-             '-o', str(cls.binary)], capture_output=True, text=True)
-        if result.returncode:
-            raise AssertionError(result.stdout + result.stderr)
+        compile_driver(cls, (REPO / 'src/stm32/pn532_uart.c').read_text(),
+                       HARNESS)
 
     def check_driver(self, mode):
         result = subprocess.run([str(self.binary), str(mode)],
@@ -154,3 +137,27 @@ class Pn532UartMappingTests(unittest.TestCase):
 
     def test_transmitted_bytes_follow_connectors_across_shared_irq(self):
         self.check_driver(2)
+
+
+def compile_driver(cls, driver, harness, hardware=HARDWARE, headers=()):
+    compiler = shutil.which('cc') or shutil.which('gcc')
+    if compiler is None:
+        raise unittest.SkipTest('UART register tests require a native C compiler')
+    workspace = tempfile.TemporaryDirectory()
+    cls.addClassCleanup(workspace.cleanup)
+    root = Path(workspace.name)
+    for header in ('board/armcm_boot.h', 'board/irq.h', 'command.h',
+                   'compiler.h', 'sched.h') + headers:
+        path = root / header
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('')
+    (root / 'internal.h').write_text(hardware)
+    source = root / 'driver_test.c'
+    source.write_text(driver + harness)
+    cls.binary = root / 'driver_test.exe'
+    result = subprocess.run(
+        [compiler, '-std=gnu11', '-Wno-pointer-to-int-cast',
+         '-I', str(root), '-I', str(REPO / 'src'), str(source),
+         '-o', str(cls.binary)], capture_output=True, text=True)
+    if result.returncode:
+        raise AssertionError(result.stdout + result.stderr)

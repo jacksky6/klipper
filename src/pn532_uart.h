@@ -20,5 +20,7 @@ int pn532_uart_write(uint8_t channel, const uint8_t *data, uint8_t len);
 uint8_t pn532_uart_read(uint8_t channel, uint8_t *data, uint8_t max_len,
                       uint8_t *status);
 void pn532_uart_clear_rx(uint8_t channel);
+uint8_t pn532_uart_rx_pending(uint8_t channel);
+void pn532_uart_rx_wake(void);
 
 #endif // pn532_uart.h

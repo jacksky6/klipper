@@ -5,6 +5,12 @@ board. The MCU transports bytes; the host diagnostic module implements
 PN532 HSU commands. The MCU connection can use CAN on PB8/PB9 or native
 Klipper USB on PA11/PA12. It does not move motors or integrate with Happy Hare.
 
+The 2026-12-01 receive update requires matching MCU firmware and
+`pn532_uart.py`. Update both before restarting the diagnostic. The product
+name and bridge version remain unchanged during this private testing stage;
+compatibility is checked using `PN532_UART_BRIDGE_RX_PUSH=1` and the new
+40-byte fragment limit. Older pull-only builds are rejected.
+
 ## Files and installation
 
 The diagnostic plugin is now tracked in this repository so a branch update
@@ -19,6 +25,7 @@ can deliver the same source that was tested:
 * `test/test_pn532_ndef.py`: transport-independent content parser tests.
 * `test/test_pn532_kconfig.py`: supported MCU transport selection tests.
 * `test/test_pn532_uart_mapping.py`: connector mapping and UART IRQ tests.
+* `test/test_pn532_uart_firmware.py`: pushed RX, scheduler and clear tests.
 * `test/configs/stm32g0b1-pn532-uart-usb.config`: native USB compile profile.
 
 On printer 140, the build checkout and running Klipper checkout are
@@ -64,6 +71,54 @@ and the sample configuration's ordered channels `0, 1, 2, 3` are retained.
 If an earlier test configuration manually swapped channels 1 and 2,
 restore their normal order when flashing the new firmware.
 
+## Pushed UART receive
+
+The MCU receives bytes into its existing independent 512-byte UART rings
+(511 usable bytes each). An RX interrupt only saves data and wakes a task.
+The first data arms a 2 ms batching timer. Normal task context sends at most
+one 40-byte fragment per timer event across all four ports, rotating ports
+with pending data. Idle ports do not arm periodic timers or send empty
+reports. Normal Klipper clock/status traffic is unaffected.
+
+The new report is:
+
+```text
+pn532_uart_rx oid=%c epoch=%u sequence=%u status=%c data=%*s
+```
+
+Each configured endpoint has its own Python receive buffer, bounded to
+4096 bytes. The MCU response callback updates it under a short thread lock;
+it does not enqueue an unbounded stream of reactor callbacks. `read()`
+consumes cached bytes immediately and returns empty when none are available.
+It sends no MCU query and waits for no reply. PN532 command handling still
+yields through the existing reader waits until complete ACK/response frames
+are available. The public diagnostic commands and three-second loop default
+are unchanged.
+
+Writes and clears retain their bounded command confirmations. `clear_rx()`
+discards the local cache and clears the MCU ring. The clear request sequence
+becomes the new report `epoch`; old in-flight reports are ignored. New-epoch
+reports arriving before the clear confirmation are retained. A failed clear
+disables RX until another clear succeeds. This barrier separates MCU reports;
+it does not cancel a PN532 command or remove bytes still on its UART wire.
+The existing PN532 abort/quiet-time cleanup remains necessary.
+
+Report sequence gaps, duplicates, UART faults, oversized fragments and host
+buffer overflow latch a per-port error and discard incomplete buffered data.
+The next read reports the error until explicitly cleared. Other ports retain
+their own data and state. Shutdown/disconnect discards caches, ends pending
+waits and disables RX; there is no automatic MCU hotplug recovery.
+
+The old READ operation is no longer used and is rejected by this firmware.
+The MCU's ordinary transmit path can drop reports under congestion; report
+sequence checking detects a gap when a later report arrives, while missing
+terminal data is detected by the reader's ACK/response timeout. This is not
+an unlimited-throughput stream or an additional retransmission protocol.
+
+Each `pn532_uart <name>` object exposes cached `rx_buffered`,
+`rx_buffer_size`, `rx_reports`, `rx_bytes`, `rx_error` and
+`rx_synchronized` status for inspection. Reading status performs no I/O.
+
 ## Native USB connection
 
 Enable extra low-level options in `make menuconfig`, select STM32G0B1,
@@ -73,7 +128,7 @@ The USB connector must route its data pins to the MCU's native USB pins;
 a power-only connector cannot provide this connection.
 
 Changing a CAN application to USB requires rebuilding and flashing MCU
-firmware. The existing Python modules, bridge protocol version 1, 46-byte
+firmware. The existing Python modules, bridge protocol version 1, 40-byte
 fragments, UART pin mapping and `NFC_UART_TEST` commands are unchanged.
 Host transport goes through the standard Klipper MCU object, not a CAN
 API inside the PN532 driver.
@@ -102,8 +157,9 @@ configuration for a board with an installed bootloader. For compile checks,
 copy it to a disposable config and build with `KCONFIG_CONFIG` and `OUT`
 pointing to separate paths. Check that the resulting dictionary includes
 `RESERVE_PINS_USB=PA11,PA12`, the eight PN532 UART pins, bridge version 1,
-and the three `config_pn532_uart`, `pn532_uart_query`, and
-`pn532_uart_result` messages.
+`PN532_UART_BRIDGE_RX_PUSH=1`, the 40-byte fragment constant, and the
+`config_pn532_uart`, `pn532_uart_query`, `pn532_uart_result`, and
+`pn532_uart_rx` messages.
 
 The original CAN compile profile is retained. Regression tests check that
 both supported transports enable the bridge and that UART host transports,
@@ -131,12 +187,13 @@ The bridge transport detects the MCU response-registration API, following
 the approach in Cartographer3D's platform adapters (reviewed at commit
 `7900fafb`). New Klipper uses `register_serial_response(callback, format,
 oid)`; older Klipper and Kalico use `register_response(callback, name,
-oid)`. The callback still passes results into the reactor with
-`async_complete()`, and the request sequence filter remains active.
+oid)`. Command confirmations pass results into the reactor with
+`async_complete()` and retain request sequence filtering. RX callbacks
+append bounded per-port data under a thread lock.
 
 The plugin does not require matching host and firmware Git revisions.
-It requires bridge protocol version 1, 46-byte fragments, the three bridge
-commands/responses, and compatible host APIs. Stock Klipper firmware on
+It requires bridge protocol version 1, RX-push capability, 40-byte fragments,
+the four bridge commands/responses, and compatible host APIs. Stock Klipper firmware on
 the hub cannot supply those custom commands. A normal printer motherboard
 can keep its existing Klipper/Kalico firmware while the hub runs the
 dedicated image. No main Klipper/Kalico Python files need patching.
@@ -150,9 +207,16 @@ and trigger-dispatch compatibility from Cartographer are not needed here.
 
 Reference: [Cartographer3D platform adapters](https://github.com/Cartographer3D/cartographer3d-plugin/tree/7900fafb2b555273e718a6cce920b5269e84a0ae/src/cartographer/adapters).
 
-The full PN532 suite now has 102 tests, including legacy response
-registration, modern-API precedence, request sequence filtering through
-the legacy callback, firmware protocol rejection, and firmware identity.
+The full PN532 suite now has 128 tests, including pushed RX isolation,
+clear/report ordering, bounded buffers, UART errors, report sequence checks,
+shutdown, full raw-JSON reads, native C scheduler tests, legacy response
+registration, modern-API precedence, capability rejection and firmware identity.
+The complete suite passed in an isolated snapshot on printer 140 with
+Python 3.10.12 and native GCC 11.2. A separate check used its real Klipper
+reactor with simulated MCU callbacks from worker threads, receiving data
+before command confirmations and completing a 496-byte raw-JSON read.
+CAN and USB images also compiled with ARM GCC 10.3.1. These checks do not
+replace flashing and physical four-port stability tests.
 Additional checks executed the actual `register_response()` methods from
 Klipper v0.12.0, v0.13.0 and Kalico main against the plugin's registration
 path. These are software compatibility checks; hardware tests on each host
@@ -403,7 +467,7 @@ command frame. The existing command order and SAM parameters are retained.
 
 The wake prefix is `55 55` followed by fourteen zero bytes. The complete
 writes are 25 bytes for GetFirmwareVersion and 28 bytes for SAMConfiguration.
-Both fit within the existing 46-byte bridge request. The host therefore
+Both fit within the current 40-byte bridge request. The host therefore
 does not split either prefix from its command, and the MCU enqueues each
 request in one operation.
 

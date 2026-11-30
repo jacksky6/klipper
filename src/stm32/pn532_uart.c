@@ -44,6 +44,7 @@ uart_irq(uint8_t channel)
     struct uart_buffer *buf = &uart_buffers[channel];
     if (!buf->active)
         return;
+    uint8_t was_pending = (buf->rx_read != buf->rx_write || buf->rx_status);
     USART_TypeDef *regs = uart_pins[channel].regs;
     uint32_t isr = regs->ISR;
     uint32_t errors = isr & (USART_ISR_ORE | USART_ISR_FE
@@ -72,6 +73,8 @@ uart_irq(uint8_t channel)
             buf->rx_write = next;
         }
     }
+    if (!was_pending && (buf->rx_read != buf->rx_write || buf->rx_status))
+        pn532_uart_rx_wake();
     if ((isr & USART_ISR_TXE_TXFNF)
         && (regs->CR1 & USART_CR1_TXEIE_TXFNFIE)) {
         if (buf->tx_read == buf->tx_write) {
@@ -160,8 +163,8 @@ pn532_uart_read(uint8_t channel, uint8_t *data, uint8_t max_len,
     struct uart_buffer *buf = &uart_buffers[channel];
     irqstatus_t flag = irq_save();
     *status = buf->rx_status;
-    // Read available data first. The host can decide whether to use data
-    // that arrived alongside error flags, or clear the buffer after read.
+    buf->rx_status = 0;
+    // Report errors once. The host latches them until an explicit clear.
     uint8_t len = 0;
     while (len < max_len && buf->rx_read != buf->rx_write) {
         data[len++] = buf->rx[buf->rx_read];
@@ -169,6 +172,16 @@ pn532_uart_read(uint8_t channel, uint8_t *data, uint8_t max_len,
     }
     irq_restore(flag);
     return len;
+}
+
+uint8_t
+pn532_uart_rx_pending(uint8_t channel)
+{
+    struct uart_buffer *buf = &uart_buffers[channel];
+    irqstatus_t flag = irq_save();
+    uint8_t pending = (buf->rx_read != buf->rx_write || buf->rx_status);
+    irq_restore(flag);
+    return pending;
 }
 
 void
