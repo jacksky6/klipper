@@ -1,0 +1,286 @@
+# Klipper / Fluidd test commands for the four-port PN532 UART bridge.
+#
+# Copyright (C) 2026 jacksky6 <43677241+jacksky6@users.noreply.github.com>
+# PN532 HSU framing adapted from Happy Hare's pn532_uart_driver.py,
+# Copyright (C) 2022-2026 moggieuk <moggieuk@hotmail.com>.
+# PN532 commands and target fields follow Happy Hare's pn532_driver.py,
+# Copyright (C) 2026 WoodWorker.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
+# Install alongside pn532_uart.py in the running Klipper's klippy/extras/.
+# See config/sample-pn532-uart-test.cfg and docs/PN532_UART.md.
+import logging
+
+from .pn532_uart import Pn532UartError
+
+
+ACK = bytes.fromhex("00 00 ff 00 ff 00")
+WAKE = b"\x55\x55" + bytes(14)
+LOG = logging.getLogger(__name__)
+
+
+class TestError(RuntimeError):
+    pass
+
+
+def make_frame(command):
+    data = b"\xd4" + command
+    return (b"\x00\x00\xff" + bytes([len(data), -len(data) & 0xff]) + data
+            + bytes([-sum(data) & 0xff, 0]))
+
+
+class HsuFrames:
+    """Keep partial HSU frames across reads and validate checksums."""
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def pop(self):
+        buf = self.buffer
+        start = buf.find(b"\x00\xff")
+        if start < 0:
+            buf[:] = b"\x00" if buf[-1:] == b"\x00" else b""
+            return None
+        del buf[:start]
+        if len(buf) < 5:
+            return None
+        length, lcs = buf[2:4]
+        if (length, lcs) in ((0, 0xff), (0xff, 0)):
+            if buf[4] != 0:
+                raise TestError("Invalid PN532 ACK/NACK frame")
+            del buf[:5]
+            return "ack" if length == 0 else "nack", b""
+        if (length, lcs) == (0xff, 0xff):
+            raise TestError("Unexpected PN532 extended frame")
+        if not length or (length + lcs) & 0xff:
+            raise TestError("Invalid PN532 length checksum")
+        end = length + 5
+        if len(buf) < end:
+            return None
+        data = bytes(buf[4:end - 1])
+        if (sum(data) + buf[end - 1]) & 0xff:
+            raise TestError("Invalid PN532 data checksum")
+        # The trailing 00 may arrive in a later CAN fragment.
+        del buf[:end]
+        return "info", data
+
+
+class Reader:
+    def __init__(self, transport, reactor, name, debug=False):
+        self.transport = transport
+        self.reactor = reactor
+        self.name = name
+        self.debug = debug
+        self.frames = HsuFrames()
+        self.initialized = False
+        self.last_result = "not initialized"
+        self.last_error = ""
+
+    def _pause(self, seconds):
+        self.reactor.pause(self.reactor.monotonic() + seconds)
+
+    def _clear(self):
+        self.frames.buffer.clear()
+        try:
+            self.transport.clear_rx()
+        except Pn532UartError as error:
+            raise TestError("UART clear RX: %s" % error) from error
+
+    def _write(self, data):
+        if self.debug:
+            LOG.info("PN532 [%s] TX %s", self.name, data.hex(" "))
+        try:
+            self.transport.write(data)
+        except Pn532UartError as error:
+            raise TestError("UART write: %s" % error) from error
+
+    def _wait(self, expected, timeout):
+        deadline = self.reactor.monotonic() + timeout
+        while self.reactor.monotonic() < deadline:
+            frame = self.frames.pop()
+            if frame is not None:
+                kind, data = frame
+                if kind == "nack":
+                    raise TestError("PN532 returned NACK")
+                if kind != expected:
+                    raise TestError("Expected %s, received %s"
+                                    % (expected, kind))
+                return data
+            try:
+                data = self.transport.read()
+            except Pn532UartError as error:
+                raise TestError("UART read: %s" % error) from error
+            if data:
+                if self.debug:
+                    LOG.info("PN532 [%s] RX %s", self.name, data.hex(" "))
+                self.frames.buffer.extend(data)
+                if len(self.frames.buffer) > 512:
+                    raise TestError("PN532 frame buffer overflow")
+            else:
+                self._pause(.005)
+        raise TestError("PN532 %s timeout" % expected)
+
+    def _command(self, name, command, timeout=.35, wake=False):
+        try:
+            self._clear()
+            frame = make_frame(command)
+            if wake:
+                # Before SAM completes, a separate wake and delayed command
+                # can be ignored. Queue both in one bridge write (25/28 bytes).
+                frame = WAKE + frame
+            self._write(frame)
+            self._wait("ack", .25)
+            reply = self._wait("info", timeout)
+            if reply[:2] != bytes([0xd5, command[0] + 1]):
+                raise TestError("Unexpected response " + reply.hex(" "))
+            return reply[2:]
+        except TestError as error:
+            raise TestError("%s (0x%02X): %s"
+                            % (name, command[0], error)) from error
+
+    def _field_off(self):
+        self._command("RFConfiguration(field off)", b"\x32\x01\x00")
+
+    def version(self):
+        reply = self._command("GetFirmwareVersion", b"\x02", wake=True)
+        if len(reply) != 4 or reply[0] != 0x32:
+            raise TestError("GetFirmwareVersion: unexpected payload "
+                            + reply.hex(" "))
+        return "PN532 firmware %d.%d, support 0x%02X" % tuple(reply[1:])
+
+    def init(self):
+        self.initialized = False
+        version = self.version()
+        self._command("SAMConfiguration", b"\x14\x01\x00\x00", wake=True)
+        # One passive activation attempt gives no-tag its own response.
+        self._command("RFConfiguration(retries)", b"\x32\x05\xff\x01\x00")
+        self._field_off()
+        self.initialized = True
+        return version + " | initialized"
+
+    def _abort_scan(self):
+        self._write(ACK)
+        self._pause(.020)
+        self._clear()
+
+    def scan(self):
+        if not self.initialized:
+            self.init()
+        try:
+            result = self._scan_target()
+        except TestError:
+            try:
+                self._field_off()
+            except TestError as error:
+                LOG.warning("PN532 [%s] field-off cleanup: %s",
+                            self.name, error)
+            raise
+        self._field_off()
+        return result
+
+    def _scan_target(self):
+        try:
+            data = self._command("InListPassiveTarget", b"\x4a\x01\x00", .6)
+        except TestError:
+            try:
+                self._abort_scan()
+            except TestError as error:
+                LOG.warning("PN532 [%s] scan abort: %s", self.name, error)
+            raise
+        if data == b"\x00":
+            return "no tag"
+        if (len(data) < 6 or data[0] != 1 or data[5] not in (4, 7, 10)
+                or len(data) < 6 + data[5]):
+            raise TestError("InListPassiveTarget: invalid target data "
+                            + data.hex(" "))
+        uid = data[6:6 + data[5]].hex(":").upper()
+        release = self._command("InRelease", bytes([0x52, data[1]]))
+        if release != b"\x00":
+            raise TestError("InRelease: unexpected status "
+                            + release.hex(" "))
+        return "UID %s | ATQA %s | SAK %02X" % (
+            uid, data[2:4].hex().upper(), data[4])
+
+
+class PN532UartTest:
+    def __init__(self, config):
+        printer = config.get_printer()
+        self.reactor = printer.get_reactor()
+        self.lock = self.reactor.mutex()
+        names = config.getlist("ports")
+        if not 1 <= len(names) <= 4 or len(set(names)) != len(names):
+            raise config.error("ports must list 1 to 4 unique pn532_uart names")
+        debug = config.getboolean("debug", False)
+        self.readers = []
+        for name in names:
+            section = "pn532_uart " + name
+            if not config.has_section(section):
+                raise config.error("Missing [%s] section" % section)
+            transport = printer.load_object(config, section)
+            self.readers.append(Reader(transport, self.reactor, name, debug))
+        printer.lookup_object("gcode").register_command(
+            "NFC_UART_TEST", self.cmd_NFC_UART_TEST,
+            desc="Initialize or read configured PN532 UART test readers")
+        printer.register_event_handler("klippy:shutdown", self._shutdown)
+        printer.register_event_handler("klippy:disconnect", self._shutdown)
+
+    def _shutdown(self):
+        for reader in self.readers:
+            reader.initialized = False
+
+    def _ports(self, gcmd):
+        selection = gcmd.get("PORT", "ALL").strip().upper()
+        if selection == "ALL":
+            return range(len(self.readers))
+        choices = [str(i + 1) for i in range(len(self.readers))]
+        ports = [port.strip() for port in selection.split(",")]
+        if any(port not in choices for port in ports):
+            raise gcmd.error("PORT must be ALL or a list from %s"
+                             % ", ".join(choices))
+        return sorted({int(port) - 1 for port in ports})
+
+    def cmd_NFC_UART_TEST(self, gcmd):
+        action = gcmd.get("ACTION", "STATUS").strip().upper()
+        if action not in ("INIT", "READ", "VERSION", "STATUS"):
+            raise gcmd.error("ACTION must be INIT, READ, VERSION or STATUS")
+        ports = self._ports(gcmd)
+        with self.lock:
+            for index in ports:
+                reader = self.readers[index]
+                identity = "PN532 port %d [%s]" % (index + 1, reader.name)
+                if action == "STATUS":
+                    gcmd.respond_info(
+                        "%s | initialized=%s | last=%s | error=%s"
+                        % (identity, reader.initialized, reader.last_result,
+                           reader.last_error or "none"))
+                    continue
+                try:
+                    if action == "INIT":
+                        result = reader.init()
+                    elif action == "READ":
+                        result = reader.scan()
+                    else:
+                        result = reader.version()
+                except TestError as error:
+                    reader.initialized = False
+                    reader.last_error = str(error)
+                    message = "%s | %s failed | %s" % (
+                        identity, action, error)
+                    LOG.warning(message)
+                    gcmd.respond_info("WARNING: " + message)
+                    continue
+                reader.last_error = ""
+                reader.last_result = result
+                LOG.info("%s | %s | %s", identity, action, result)
+                gcmd.respond_info("%s | %s" % (identity, result))
+
+    def get_status(self, eventtime):
+        return {"ports": {
+            reader.name: {"initialized": reader.initialized,
+                          "last_result": reader.last_result,
+                          "last_error": reader.last_error}
+            for reader in self.readers}}
+
+
+def load_config(config):
+    return PN532UartTest(config)
