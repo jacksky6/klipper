@@ -33,9 +33,14 @@ class FakeTransport:
         self.buffer = bytearray()
         self.writes = []
         self.fail_opcode = None
+        self.fail_config = None
         self.scan_timeout = False
+        self.scan_ack_timeout = False
         self.tag = False
+        self.target_data = bytes.fromhex("01 01 04 00 08 04 de ad be ef")
         self.sam_configured = False
+        self.rx_gain_register = None
+        self.rx_gain_profile = None
 
     def clear_rx(self):
         self.buffer.clear()
@@ -50,18 +55,28 @@ class FakeTransport:
         opcode = frame[6]
         if opcode == self.fail_opcode:
             raise module.Pn532UartError("UART framing error")
+        if opcode == 0x32 and frame[7] == self.fail_config:
+            raise module.Pn532UartError("UART framing error")
         # Reproduce the USB/TTL hardware result: before SAM completes,
         # a separate wake write does not make a later command respond.
         if not self.sam_configured and not has_wake:
             return
+        if opcode == 0x4a:
+            # Real PN532 firmware loads the Type A analog profile on activation.
+            self.rx_gain_register = (
+                self.rx_gain_profile if self.rx_gain_profile is not None else 0x59)
+        if opcode == 0x32 and frame[7] == 0x0a:
+            self.rx_gain_profile = frame[8]
         replies = {
             0x02: b"\x32\x01\x06\x07",
             0x14: b"",
             0x32: b"",
-            0x4a: b"\x01\x01\x04\x00\x08\x04\xde\xad\xbe\xef"
-                if self.tag else b"\x00",
+            0x4a: self.target_data if self.tag else b"\x00",
             0x52: b"\x00",
+            0x08: b"",
         }
+        if opcode == 0x4a and self.scan_ack_timeout:
+            return
         self.buffer.extend(module.ACK)
         if opcode == 0x4a and self.scan_timeout:
             return
@@ -71,6 +86,8 @@ class FakeTransport:
             + data + bytes([-sum(data) & 255, 0]))
         if opcode == 0x14:
             self.sam_configured = True
+        if opcode == 0x08:
+            self.rx_gain_register = frame[9]
 
     def read(self):
         data = bytes(self.buffer[:3])
@@ -131,6 +148,12 @@ class FakeConfig:
         return self.file.getboolean("pn532_uart_test", option,
                                     fallback=default)
 
+    def getint(self, option, default, minval=None):
+        value = self.file.getint("pn532_uart_test", option, fallback=default)
+        if minval is not None and value < minval:
+            raise self.error("Invalid " + option)
+        return value
+
     def has_section(self, name):
         return self.file.has_section(name)
 
@@ -144,6 +167,20 @@ class FakeCommand:
 
     def get(self, name, default):
         return self.params.get(name, default)
+
+    def get_int(self, name, default=None, minval=None, maxval=None):
+        value = int(self.params[name]) if name in self.params else default
+        if value is not None and ((minval is not None and value < minval)
+                                  or (maxval is not None and value > maxval)):
+            raise self.error("Invalid " + name)
+        return value
+
+    def get_float(self, name, default=None, minval=None, maxval=None):
+        value = float(self.params[name]) if name in self.params else default
+        if value is not None and ((minval is not None and value < minval)
+                                  or (maxval is not None and value > maxval)):
+            raise self.error("Invalid " + name)
+        return value
 
     def respond_info(self, message):
         self.output.append(message)
@@ -203,7 +240,7 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(port.writes, [
             module.WAKE + module.make_frame(b"\x02"),
             module.WAKE + module.make_frame(b"\x14\x01\x00\x00"),
-            module.make_frame(b"\x32\x05\xff\x01\x00"),
+            module.make_frame(b"\x32\x05\xff\x01\xff"),
             module.make_frame(b"\x32\x01\x00"),
         ])
         # Each complete initialization write must fit one CAN bridge
@@ -236,6 +273,7 @@ class PluginTests(unittest.TestCase):
         output = self.run_command(ACTION="READ", PORT="1")
         self.assertIn("no tag", output[0])
         self.assertEqual(self.ports[0].writes, [
+            module.make_frame(b"\x32\x01\x01"),
             module.make_frame(b"\x4a\x01\x00"),
             module.make_frame(b"\x32\x01\x00")])
 
@@ -267,7 +305,9 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(self.ports[3].writes)
 
     def test_status_does_not_send(self):
-        self.assertEqual(len(self.run_command()), 4)
+        output = self.run_command()
+        self.assertEqual(len(output), 4)
+        self.assertIn("rx_gain=0 | last=not initialized", output[0])
         self.assertTrue(all(not port.writes for port in self.ports))
         self.assertFalse(
             self.plugin.get_status(0)["ports"]["port1"]["initialized"])
@@ -281,13 +321,143 @@ class PluginTests(unittest.TestCase):
 
     def test_scan_timeout_is_aborted_and_releases_rf(self):
         self.ports[0].scan_timeout = True
-        with self.assertLogs(module.LOG, level="WARNING"):
+        with self.assertNoLogs(module.LOG, level="WARNING"):
             output = self.run_command(ACTION="READ", PORT="1")
-        self.assertIn("InListPassiveTarget (0x4A): PN532 info timeout",
-                      output[0])
+        self.assertIn("no tag", output[0])
+        self.assertTrue(self.plugin.readers[0].initialized)
         self.assertIn(module.ACK, self.ports[0].writes)
         self.assertEqual(self.ports[0].writes[-1],
                          module.make_frame(b"\x32\x01\x00"))
+
+    def test_read_timeout_is_configurable_and_keeps_reader_ready(self):
+        self.ports[0].scan_timeout = True
+        before = self.config.printer.reactor.now
+        output = self.run_command(ACTION="READ", PORT="1", TIMEOUT="2")
+        elapsed = self.config.printer.reactor.now - before
+        self.assertIn("no tag", output[0])
+        self.assertGreaterEqual(elapsed, 2.)
+        self.assertLess(elapsed, 2.2)
+        self.assertTrue(self.plugin.readers[0].initialized)
+        self.assertEqual(self.plugin.readers[0].last_error, "")
+
+    def test_missing_scan_ack_remains_a_communication_warning(self):
+        self.ports[0].scan_ack_timeout = True
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="READ", PORT="1")
+        self.assertIn("InListPassiveTarget (0x4A): PN532 ack timeout",
+                      output[0])
+        self.assertFalse(self.plugin.readers[0].initialized)
+        self.assertIn(module.ACK, self.ports[0].writes)
+        self.assertEqual(self.ports[0].writes[-1],
+                         module.make_frame(b"\x32\x01\x00"))
+
+    def test_default_rx_gain_does_not_write_registers(self):
+        self.run_command(ACTION="INIT", PORT="ALL")
+        self.assertTrue(all(port.rx_gain_profile is None
+                            for port in self.ports))
+        self.assertEqual(self.plugin.get_status(0)["ports"]["port1"]["rx_gain"],
+                         0)
+
+    def test_configured_rx_gain_matches_happy_hare_encodings(self):
+        for db, code in ((18, 2), (23, 3), (33, 4),
+                         (38, 5), (43, 6), (48, 7)):
+            config = FakeConfig()
+            config.file.set("pn532_uart_test", "rx_gain", str(db))
+            plugin = module.load_config(config)
+            reader = plugin.readers[0]
+            reader.init()
+            port = config.printer.ports["pn532_uart port1"]
+            value = (code << 4) | 0x09
+            self.assertEqual(port.rx_gain_profile, value)
+            self.assertIn(module.make_frame(
+                b"\x32\x0a" + bytes([value])
+                + bytes.fromhex("f4 3f 11 4d 85 61 6f 26 62 87")), port.writes)
+            reader.scan(timeout=.05)
+            self.assertEqual(port.rx_gain_register, value)
+            self.assertEqual(reader.rx_gain, db)
+            self.assertTrue(reader.initialized)
+
+    def test_live_rx_gain_only_changes_selected_reader(self):
+        self.run_command(ACTION="INIT", PORT="ALL")
+        output = self.run_command(ACTION="GAIN", PORT="2", RX_GAIN="48")
+        self.assertIn("48 dB", output[0])
+        self.assertEqual(self.ports[1].rx_gain_profile, 0x79)
+        self.assertTrue(all(port.rx_gain_profile is None
+                            for i, port in enumerate(self.ports) if i != 1))
+        # A later INIT reapplies this reader's selected gain.
+        self.ports[1].rx_gain_profile = None
+        self.run_command(ACTION="INIT", PORT="2")
+        self.assertEqual(self.ports[1].rx_gain_profile, 0x79)
+
+    def test_real_seven_byte_ntag_uid_and_release(self):
+        port = self.ports[0]
+        port.tag = True
+        # Payload captured from the user's card through standard HSU polling.
+        port.target_data = bytes.fromhex(
+            "01 01 00 44 00 07 04 85 1f af 73 26 81")
+        output = self.run_command(ACTION="READ", PORT="1", TIMEOUT="2")
+        self.assertIn("UID 04:85:1F:AF:73:26:81 | ATQA 0044 | SAK 00",
+                      output[0])
+        self.assertEqual(port.writes[-2:],
+                         [module.make_frame(b"\x52\x01"),
+                          module.make_frame(b"\x32\x01\x00")])
+
+    def test_receive_gain_survives_passive_activation_profile_load(self):
+        self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
+        self.run_command(ACTION="READ", PORT="1", TIMEOUT="0.1")
+        self.assertEqual(self.ports[0].rx_gain_register & 0x70, 0x70)
+
+    def test_gain_and_read_use_native_klipper_gcode_parameters(self):
+        dispatch = gcode.GCodeDispatch(self.config.printer)
+        self.config.printer.gcode = dispatch
+        plugin = module.load_config(self.config)
+        output = []
+        dispatch.register_output_handler(output.append)
+        dispatch._handle_ready()
+        dispatch.run_script_from_command(
+            "NFC_UART_TEST ACTION=GAIN PORT=1 RX_GAIN=48")
+        dispatch.run_script_from_command(
+            "NFC_UART_TEST ACTION=READ PORT=1 TIMEOUT=0.1")
+        dispatch.run_script_from_command(
+            "NFC_UART_TEST ACTION=STATUS PORT=1")
+        self.assertEqual(plugin.readers[0].rx_gain, 48)
+        self.assertTrue(any("rx_gain=48 | last=no tag" in line
+                            for line in output))
+
+    def test_failed_gain_write_invalidates_readiness_without_saving_gain(self):
+        self.run_command(ACTION="INIT", PORT="1")
+        self.ports[0].fail_config = 0x0a
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
+        self.assertIn("RFConfiguration(rx_gain)", output[0])
+        self.assertFalse(self.plugin.readers[0].initialized)
+        self.assertEqual(self.plugin.readers[0].rx_gain, 0)
+
+    def test_zero_gain_keeps_current_hardware_setting(self):
+        self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="43")
+        self.run_command(ACTION="READ", PORT="1")
+        before = len(self.ports[0].writes)
+        output = self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="0")
+        self.assertIn("unchanged", output[0])
+        self.assertEqual(len(self.ports[0].writes), before)
+        self.assertEqual(self.ports[0].rx_gain_profile, 0x69)
+        self.assertEqual(self.ports[0].rx_gain_register, 0x69)
+        self.assertEqual(self.plugin.readers[0].rx_gain, 0)
+
+    def test_invalid_gain_or_timeout_is_rejected_before_io(self):
+        for params in ({"ACTION": "GAIN", "RX_GAIN": "25"},
+                       {"ACTION": "GAIN"},
+                       {"ACTION": "READ", "TIMEOUT": "0"},
+                       {"ACTION": "READ", "TIMEOUT": "11"},
+                       {"ACTION": "READ", "TIMEOUT": "nan"},
+                       {"ACTION": "READ", "TIMEOUT": "inf"}):
+            with self.assertRaises(ValueError):
+                self.run_command(**params)
+        self.assertTrue(all(not port.writes for port in self.ports))
+        config = FakeConfig()
+        config.file.set("pn532_uart_test", "rx_gain", "25")
+        with self.assertRaises(ValueError):
+            module.load_config(config)
 
     def test_shutdown_invalidates_readiness(self):
         self.run_command(ACTION="INIT")

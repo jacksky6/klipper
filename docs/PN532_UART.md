@@ -43,6 +43,8 @@ require rebuilding or flashing MCU firmware.
 NFC_UART_TEST ACTION=VERSION PORT=1
 NFC_UART_TEST ACTION=INIT PORT=1
 NFC_UART_TEST ACTION=READ PORT=1
+NFC_UART_TEST ACTION=READ PORT=1 TIMEOUT=2
+NFC_UART_TEST ACTION=GAIN PORT=1 RX_GAIN=48
 NFC_UART_TEST ACTION=STATUS PORT=ALL
 ```
 
@@ -51,6 +53,62 @@ separated list or `ALL` selects multiple readers. There is no PN532 I/O
 while loading the configuration. An unsuccessful operation reports a
 warning, invalidates that reader's software readiness, and does not retry
 the same operation automatically.
+
+## Bounded reads and receiver gain
+
+`READ` allows one second for the card response by default. `TIMEOUT` selects
+a response window from 0.05 to 10 seconds per reader. The PN532 is configured
+to keep passive activation running during this window, following the
+standard HSU polling model, rather than ending after one activation attempt.
+Each scan explicitly enables RF and allows 10 ms to settle. On a response
+timeout after a valid ACK, the host sends the PN532 ACK/abort frame, drains
+the response stream, and turns RF off before returning `no tag`.
+
+An ACK timeout, UART error, malformed response, or failed cleanup still
+reports a warning and invalidates readiness. A normal no-tag timeout does
+not. Successful scans release the target and turn RF off. Waiting continues
+to yield through the Klipper reactor; this is a bounded diagnostic command,
+not a background polling service.
+
+The optional `rx_gain` setting in `[pn532_uart_test]` applies to the listed
+test readers at initialization. It uses exactly the Happy Hare PN532 dB
+values: `0, 18, 23, 33, 38, 43, 48`. The default is zero. A nonzero selection
+uses the same gain codes as HH's `rx_gain.py`. The value is installed through
+the PN532 Type A 106 kbps analog profile (`RFConfiguration`, CfgItem `0x0A`).
+Only the RxGain bits of the documented profile are changed; the remaining
+analog values retain the defaults used by NXP and nfcpy.
+
+A direct write to CIU_RFCfg at `0x6316` was verified to be overwritten when
+passive activation reloads the protocol profile. The profile mechanism is
+therefore required to keep the selection active during the actual scan.
+Changing only the idle register does not provide that guarantee.
+
+`ACTION=GAIN RX_GAIN=48` changes only the selected reader(s) without editing
+the configuration. The selected value is reapplied by a later `INIT` in the
+same Klipper session. `STATUS` reports this software selection. Restarting
+Klipper returns the selection to the configuration value.
+
+Zero means **do not write the gain register**. It does not restore a previous
+or power-on gain. For a comparison after setting 48 dB, explicitly select
+the desired baseline, for example the documented Type A default `RX_GAIN=38`,
+rather than assuming zero
+will undo the register write. Receiver gain is not transmitter power.
+
+The updated reader passed 33 transport/diagnostic tests, including the
+real seven-byte UID payload captured over USB. On printer 140, an isolated
+run first showed that an idle register write to `0x78` became `0x59` after
+scanning. The final profile implementation was then verified after scans:
+48 dB read back as `0x79`, 33 dB as `0x49`, and 38 dB as `0x59`; one of these
+scans returned the real seven-byte UID. Defaults were restored afterward.
+Normal no-tag timeout cleanup also passed. Physical CAN-board tag reads remain a
+separate validation after reconnecting the module.
+
+A subsequent 40-second USB/TTL loop ran this same updated Reader without
+actively changing receive gain. It completed 90 scans, with 76 valid reads
+of UID `04:85:1F:AF:73:26:81`, ATQA `0044`, SAK `00`; other scans returned
+normal no-tag timeouts. This establishes actual tag reads by the updated
+protocol code. The card position was not controlled, so these counts are
+not a measured detection rate or a comparison with the standard library.
 
 ## 2026-11-30: initialization wake framing
 
@@ -108,3 +166,5 @@ The diagnostic fake reproduces the observed pre-SAM behavior by ignoring
 unprefixed commands until SAM succeeds. The regression checks verify both
 initialization writes, the single-request size limit, failure/recovery,
 ordinary scan framing, and the existing multi-reader/error handling.
+The fake also models the PN532's analog profile reload during passive
+activation, so an idle-only gain register write fails the regression.

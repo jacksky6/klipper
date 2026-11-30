@@ -11,6 +11,7 @@
 # Install alongside pn532_uart.py in the running Klipper's klippy/extras/.
 # See config/sample-pn532-uart-test.cfg and docs/PN532_UART.md.
 import logging
+import math
 
 from .pn532_uart import Pn532UartError
 
@@ -18,9 +19,18 @@ from .pn532_uart import Pn532UartError
 ACK = bytes.fromhex("00 00 ff 00 ff 00")
 WAKE = b"\x55\x55" + bytes(14)
 LOG = logging.getLogger(__name__)
+# Same dB values and CIU_RFCfg encodings as Happy Hare's rx_gain.py.
+RX_GAIN_CODES = {18: 2, 23: 3, 33: 4, 38: 5, 43: 6, 48: 7}
+RX_GAIN_VALUES = (0,) + tuple(sorted(RX_GAIN_CODES))
+# UM0701-02 RFConfiguration CfgItem 0x0A defaults, also used by nfcpy.
+TYPE_A_106_ANALOG = bytes.fromhex("59 f4 3f 11 4d 85 61 6f 26 62 87")
 
 
 class TestError(RuntimeError):
+    pass
+
+
+class FrameTimeout(TestError):
     pass
 
 
@@ -66,11 +76,12 @@ class HsuFrames:
 
 
 class Reader:
-    def __init__(self, transport, reactor, name, debug=False):
+    def __init__(self, transport, reactor, name, debug=False, rx_gain=0):
         self.transport = transport
         self.reactor = reactor
         self.name = name
         self.debug = debug
+        self.rx_gain = rx_gain
         self.frames = HsuFrames()
         self.initialized = False
         self.last_result = "not initialized"
@@ -118,9 +129,10 @@ class Reader:
                     raise TestError("PN532 frame buffer overflow")
             else:
                 self._pause(.005)
-        raise TestError("PN532 %s timeout" % expected)
+        raise FrameTimeout("PN532 %s timeout" % expected)
 
-    def _command(self, name, command, timeout=.35, wake=False):
+    def _command(self, name, command, timeout=.35, wake=False,
+                 allow_response_timeout=False):
         try:
             self._clear()
             frame = make_frame(command)
@@ -130,7 +142,14 @@ class Reader:
                 frame = WAKE + frame
             self._write(frame)
             self._wait("ack", .25)
-            reply = self._wait("info", timeout)
+            try:
+                reply = self._wait("info", timeout)
+            except FrameTimeout:
+                # Only a response timeout AFTER a valid ACK can be a scan miss.
+                # The caller must abort the still-running passive activation.
+                if allow_response_timeout:
+                    return None
+                raise
             if reply[:2] != bytes([0xd5, command[0] + 1]):
                 raise TestError("Unexpected response " + reply.hex(" "))
             return reply[2:]
@@ -140,6 +159,21 @@ class Reader:
 
     def _field_off(self):
         self._command("RFConfiguration(field off)", b"\x32\x01\x00")
+
+    def set_rx_gain(self, db):
+        if db not in RX_GAIN_VALUES:
+            raise TestError("Unsupported rx_gain %s" % db)
+        if db:
+            # Passive activation reloads this analog profile. A direct write
+            # to CIU_RFCfg (0x6316) is overwritten when the scan starts.
+            value = ((TYPE_A_106_ANALOG[0] & ~0x70)
+                     | (RX_GAIN_CODES[db] << 4))
+            self._command(
+                "RFConfiguration(rx_gain)",
+                b"\x32\x0a" + bytes([value]) + TYPE_A_106_ANALOG[1:])
+        self.rx_gain = db
+        return ("rx_gain=%d dB" % db if db else
+                "rx_gain=0: hardware gain unchanged")
 
     def version(self):
         reply = self._command("GetFirmwareVersion", b"\x02", wake=True)
@@ -152,8 +186,11 @@ class Reader:
         self.initialized = False
         version = self.version()
         self._command("SAMConfiguration", b"\x14\x01\x00\x00", wake=True)
-        # One passive activation attempt gives no-tag its own response.
-        self._command("RFConfiguration(retries)", b"\x32\x05\xff\x01\x00")
+        # Let the chip keep searching like the standard HSU polling flow.
+        # The host bounds each read and aborts a no-tag scan before cleanup.
+        self._command("RFConfiguration(retries)", b"\x32\x05\xff\x01\xff")
+        if self.rx_gain:
+            self.set_rx_gain(self.rx_gain)
         self._field_off()
         self.initialized = True
         return version + " | initialized"
@@ -163,11 +200,13 @@ class Reader:
         self._pause(.020)
         self._clear()
 
-    def scan(self):
+    def scan(self, timeout=1.0):
         if not self.initialized:
             self.init()
         try:
-            result = self._scan_target()
+            self._command("RFConfiguration(field on)", b"\x32\x01\x01")
+            self._pause(.010)
+            result = self._scan_target(timeout)
         except TestError:
             try:
                 self._field_off()
@@ -178,15 +217,19 @@ class Reader:
         self._field_off()
         return result
 
-    def _scan_target(self):
+    def _scan_target(self, timeout):
         try:
-            data = self._command("InListPassiveTarget", b"\x4a\x01\x00", .6)
+            data = self._command("InListPassiveTarget", b"\x4a\x01\x00",
+                                 timeout, allow_response_timeout=True)
         except TestError:
             try:
                 self._abort_scan()
             except TestError as error:
                 LOG.warning("PN532 [%s] scan abort: %s", self.name, error)
             raise
+        if data is None:
+            self._abort_scan()
+            return "no tag"
         if data == b"\x00":
             return "no tag"
         if (len(data) < 6 or data[0] != 1 or data[5] not in (4, 7, 10)
@@ -211,13 +254,18 @@ class PN532UartTest:
         if not 1 <= len(names) <= 4 or len(set(names)) != len(names):
             raise config.error("ports must list 1 to 4 unique pn532_uart names")
         debug = config.getboolean("debug", False)
+        rx_gain = config.getint("rx_gain", 0, minval=0)
+        if rx_gain not in RX_GAIN_VALUES:
+            raise config.error("rx_gain must be 0 (keep current setting) or "
+                               "18, 23, 33, 38, 43, 48 dB")
         self.readers = []
         for name in names:
             section = "pn532_uart " + name
             if not config.has_section(section):
                 raise config.error("Missing [%s] section" % section)
             transport = printer.load_object(config, section)
-            self.readers.append(Reader(transport, self.reactor, name, debug))
+            self.readers.append(Reader(transport, self.reactor, name, debug,
+                                       rx_gain))
         printer.lookup_object("gcode").register_command(
             "NFC_UART_TEST", self.cmd_NFC_UART_TEST,
             desc="Initialize or read configured PN532 UART test readers")
@@ -241,8 +289,18 @@ class PN532UartTest:
 
     def cmd_NFC_UART_TEST(self, gcmd):
         action = gcmd.get("ACTION", "STATUS").strip().upper()
-        if action not in ("INIT", "READ", "VERSION", "STATUS"):
-            raise gcmd.error("ACTION must be INIT, READ, VERSION or STATUS")
+        if action not in ("INIT", "READ", "VERSION", "STATUS", "GAIN"):
+            raise gcmd.error("ACTION must be INIT, READ, VERSION, STATUS or GAIN")
+        timeout = 1.0
+        gain = None
+        if action == "READ":
+            timeout = gcmd.get_float("TIMEOUT", 1.0, minval=.05, maxval=10.)
+            if not math.isfinite(timeout):
+                raise gcmd.error("TIMEOUT must be finite")
+        elif action == "GAIN":
+            gain = gcmd.get_int("RX_GAIN", None, minval=0)
+            if gain not in RX_GAIN_VALUES:
+                raise gcmd.error("GAIN requires RX_GAIN=0,18,23,33,38,43,48")
         ports = self._ports(gcmd)
         with self.lock:
             for index in ports:
@@ -250,15 +308,19 @@ class PN532UartTest:
                 identity = "PN532 port %d [%s]" % (index + 1, reader.name)
                 if action == "STATUS":
                     gcmd.respond_info(
-                        "%s | initialized=%s | last=%s | error=%s"
-                        % (identity, reader.initialized, reader.last_result,
-                           reader.last_error or "none"))
+                        "%s | initialized=%s | rx_gain=%s | last=%s | error=%s"
+                        % (identity, reader.initialized, reader.rx_gain,
+                           reader.last_result, reader.last_error or "none"))
                     continue
                 try:
                     if action == "INIT":
                         result = reader.init()
                     elif action == "READ":
-                        result = reader.scan()
+                        result = reader.scan(timeout)
+                    elif action == "GAIN":
+                        if gain and not reader.initialized:
+                            reader.init()
+                        result = reader.set_rx_gain(gain)
                     else:
                         result = reader.version()
                 except TestError as error:
@@ -277,6 +339,7 @@ class PN532UartTest:
     def get_status(self, eventtime):
         return {"ports": {
             reader.name: {"initialized": reader.initialized,
+                          "rx_gain": reader.rx_gain,
                           "last_result": reader.last_result,
                           "last_error": reader.last_error}
             for reader in self.readers}}
