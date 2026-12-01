@@ -26,6 +26,8 @@ LOG = logging.getLogger(__name__)
 RX_GAIN_CODES = {18: 2, 23: 3, 33: 4, 38: 5, 43: 6, 48: 7}
 RX_GAIN_VALUES = (0,) + tuple(sorted(RX_GAIN_CODES))
 DEFAULT_RX_GAIN = 23
+# UM0701-02, Table 19: Type A 106 kbps analog settings in wire order.
+TYPE_A_106_ANALOG = bytes.fromhex("59 f4 3f 11 4d 85 61 6f 26 62 87")
 
 
 class TestError(RuntimeError):
@@ -176,26 +178,37 @@ class Reader:
         if db not in RX_GAIN_VALUES:
             raise TestError("Unsupported rx_gain %s" % db)
         if db:
-            # Match Happy Hare's _PN532Base.set_rx_gain(): write CIU_RFCfg
-            # with RxGain in bits 6:4 and the documented RFLevel value of 8.
-            # Passive activation can reload it; GAIN without RX_GAIN reads
-            # the actual register rather than assuming this selection stuck.
-            value = (RX_GAIN_CODES[db] << 4) | 0x08
+            # Passive activation reloads the Type A analog settings. Update
+            # that profile as well as the live register so initialization,
+            # immediate queries and subsequent scans all use this selection.
+            value = ((TYPE_A_106_ANALOG[0] & ~0x70)
+                     | (RX_GAIN_CODES[db] << 4))
+            self._command(
+                "RFConfiguration(rx_gain)",
+                b"\x32\x0a" + bytes([value]) + TYPE_A_106_ANALOG[1:],
+                timeout=.200)
             self._command(
                 "WriteRegister(rx_gain)",
                 b"\x08\x63\x16" + bytes([value]), timeout=.200)
+            actual = self._read_rx_gain_register()
+            if (actual & 0x70) != (value & 0x70):
+                raise TestError("rx_gain verification failed: requested %d dB, "
+                                "CIU_RFCfg=0x%02X" % (db, actual))
         self.rx_gain = db
         return ("rx_gain=%d dB" % db if db else
                 "rx_gain=0: hardware gain unchanged")
 
-    def read_rx_gain(self):
-        if not self.initialized:
-            raise TestError("Reader is not initialized; run ACTION=INIT first")
+    def _read_rx_gain_register(self):
         value = self._command("ReadRegister(rx_gain)", b"\x06\x63\x16",
                               timeout=.200)
         if len(value) != 1:
             raise TestError("ReadRegister(rx_gain): expected one byte")
-        register = value[0]
+        return value[0]
+
+    def read_rx_gain(self):
+        if not self.initialized:
+            raise TestError("Reader is not initialized; run ACTION=INIT first")
+        register = self._read_rx_gain_register()
         code = (register >> 4) & 7
         db = next((db for db, encoded in RX_GAIN_CODES.items()
                    if encoded == code), None)

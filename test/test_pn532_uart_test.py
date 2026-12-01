@@ -70,6 +70,7 @@ class FakeTransport:
         self.sam_configured = False
         self.rx_gain_register = None
         self.rx_gain_profile = None
+        self.ignore_gain_write = False
         self.memory = bytearray(1024)
         self.memory[12:16] = bytes.fromhex("e1 10 3e 00")
         self.read_pages = []
@@ -141,7 +142,7 @@ class FakeTransport:
             + data + bytes([-sum(data) & 255, 0]))
         if opcode == 0x14:
             self.sam_configured = True
-        if opcode == 0x08:
+        if opcode == 0x08 and not self.ignore_gain_write:
             self.rx_gain_register = frame[9]
 
     def read(self):
@@ -370,8 +371,8 @@ class PluginTests(unittest.TestCase):
         self.ports[0].fail_opcode = None
         reactor.run_next_timer()
         self.assertTrue(self.plugin.readers[0].initialized)
-        self.assertIsNone(self.ports[0].rx_gain_profile)
-        self.assertIn(module.make_frame(b"\x08\x63\x16\x38"),
+        self.assertEqual(self.ports[0].rx_gain_profile, 0x39)
+        self.assertIn(module.make_frame(b"\x08\x63\x16\x39"),
                       self.ports[0].writes)
 
     def test_loop_timeout_and_one_shot_commands_coexist(self):
@@ -702,7 +703,10 @@ class PluginTests(unittest.TestCase):
             module.WAKE + module.make_frame(b"\x02"),
             module.WAKE + module.make_frame(b"\x14\x01\x00\x00"),
             module.make_frame(b"\x32\x05\xff\x01\xff"),
-            module.make_frame(b"\x08\x63\x16\x38"),
+            module.make_frame(bytes.fromhex(
+                "32 0a 39 f4 3f 11 4d 85 61 6f 26 62 87")),
+            module.make_frame(b"\x08\x63\x16\x39"),
+            module.make_frame(b"\x06\x63\x16"),
             module.make_frame(b"\x32\x01\x00"),
         ])
         # Each complete initialization write must fit one CAN bridge
@@ -815,9 +819,9 @@ class PluginTests(unittest.TestCase):
 
     def test_default_rx_gain_applies_23_db_to_all_readers(self):
         self.run_command(ACTION="INIT", PORT="ALL")
-        self.assertTrue(all(port.rx_gain_register == 0x38
+        self.assertTrue(all(port.rx_gain_register == 0x39
                             for port in self.ports))
-        self.assertTrue(all(port.rx_gain_profile is None for port in self.ports))
+        self.assertTrue(all(port.rx_gain_profile == 0x39 for port in self.ports))
         self.assertEqual(self.plugin.get_status(0)["ports"]["port1"]["rx_gain"],
                          23)
 
@@ -831,7 +835,7 @@ class PluginTests(unittest.TestCase):
         for reader in plugin.readers:
             reader.init()
         self.assertEqual([port.rx_gain_register for port in
-                          config.printer.ports.values()], [0x28, None, 0x78, 0x38])
+                          config.printer.ports.values()], [0x29, None, 0x79, 0x39])
         self.assertTrue(all(("pn532_uart " + name, "rx_gain")
                             in config.access_tracking
                             for name in ("port1", "port2", "port3", "port4")))
@@ -879,13 +883,14 @@ class PluginTests(unittest.TestCase):
         port, _ = self.set_card('{"spool_id":123}')
         output = self.run_command(ACTION="DATA", PORT="1")
         self.assertIn("spool_id=123", "\n".join(output))
-        gain = module.make_frame(b"\x08\x63\x16\x38")
+        gain = module.make_frame(bytes.fromhex(
+            "32 0a 39 f4 3f 11 4d 85 61 6f 26 62 87"))
         scan = module.make_frame(b"\x4a\x01\x00")
         self.assertLess(port.writes.index(gain), port.writes.index(scan))
-        self.assertEqual(port.rx_gain_register, 0x59)
+        self.assertEqual(port.rx_gain_register, 0x39)
         self.run_command(ACTION="DATA", PORT="1")
         self.assertEqual(port.writes.count(gain), 1)
-        self.assertEqual(port.rx_gain_register, 0x59)
+        self.assertEqual(port.rx_gain_register, 0x39)
 
     def test_live_override_survives_automatic_recovery_but_restart_uses_default(self):
         self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
@@ -897,12 +902,12 @@ class PluginTests(unittest.TestCase):
         port.fail_opcode = None
         self.run_command(ACTION="READ", PORT="1")
         self.assertEqual(self.plugin.readers[0].rx_gain, 48)
-        self.assertIn(module.make_frame(b"\x08\x63\x16\x78"), port.writes)
-        self.assertEqual(port.rx_gain_register, 0x59)
+        self.assertIn(module.make_frame(b"\x08\x63\x16\x79"), port.writes)
+        self.assertEqual(port.rx_gain_register, 0x79)
         restarted = module.load_config(self.config)
         restarted.readers[0].scan(timeout=.05)
         self.assertEqual(restarted.readers[0].rx_gain, 23)
-        self.assertEqual(port.rx_gain_register, 0x59)
+        self.assertEqual(port.rx_gain_register, 0x39)
 
     def test_configured_rx_gain_matches_happy_hare_encodings(self):
         for db, code in ((18, 2), (23, 3), (33, 4),
@@ -913,13 +918,13 @@ class PluginTests(unittest.TestCase):
             reader = plugin.readers[0]
             reader.init()
             port = config.printer.ports["pn532_uart port1"]
-            value = (code << 4) | 0x08
+            value = (code << 4) | 0x09
             self.assertEqual(port.rx_gain_register, value)
-            self.assertIsNone(port.rx_gain_profile)
+            self.assertEqual(port.rx_gain_profile, value)
             self.assertIn(module.make_frame(
                 b"\x08\x63\x16" + bytes([value])), port.writes)
             reader.scan(timeout=.05)
-            self.assertEqual(port.rx_gain_register, 0x59)
+            self.assertEqual(port.rx_gain_register, value)
             self.assertEqual(reader.rx_gain, db)
             self.assertTrue(reader.initialized)
 
@@ -927,13 +932,13 @@ class PluginTests(unittest.TestCase):
         self.run_command(ACTION="INIT", PORT="ALL")
         output = self.run_command(ACTION="GAIN", PORT="2", RX_GAIN="48")
         self.assertIn("48 dB", output[0])
-        self.assertEqual(self.ports[1].rx_gain_register, 0x78)
-        self.assertTrue(all(port.rx_gain_register == 0x38
+        self.assertEqual(self.ports[1].rx_gain_register, 0x79)
+        self.assertTrue(all(port.rx_gain_register == 0x39
                             for i, port in enumerate(self.ports) if i != 1))
         # A later INIT reapplies this reader's selected gain.
         self.ports[1].rx_gain_register = None
         self.run_command(ACTION="INIT", PORT="2")
-        self.assertEqual(self.ports[1].rx_gain_register, 0x78)
+        self.assertEqual(self.ports[1].rx_gain_register, 0x79)
 
     def test_real_seven_byte_ntag_uid_and_release(self):
         port = self.ports[0]
@@ -948,19 +953,21 @@ class PluginTests(unittest.TestCase):
                          [module.make_frame(b"\x52\x01"),
                           module.make_frame(b"\x32\x01\x00")])
 
-    @unittest.expectedFailure
     def test_receive_gain_survives_passive_activation_profile_load(self):
-        # Known limitation retained for HH comparison: its direct register
-        # write is overwritten when the PN532 loads the Type A scan profile.
         self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
         self.run_command(ACTION="READ", PORT="1", TIMEOUT="0.1")
         self.assertEqual(self.ports[0].rx_gain_register & 0x70, 0x70)
 
-    def test_gain_write_uses_happy_hare_register_command(self):
+    def test_gain_updates_scan_profile_and_current_register(self):
         self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
-        self.assertIn(module.make_frame(b"\x08\x63\x16\x78"),
-                      self.ports[0].writes)
-        self.assertIsNone(self.ports[0].rx_gain_profile)
+        port = self.ports[0]
+        profile = module.make_frame(bytes.fromhex(
+            "32 0a 79 f4 3f 11 4d 85 61 6f 26 62 87"))
+        register = module.make_frame(b"\x08\x63\x16\x79")
+        self.assertEqual(port.writes[-3:],
+                         [profile, register, module.make_frame(b"\x06\x63\x16")])
+        self.assertEqual(port.rx_gain_profile, 0x79)
+        self.assertEqual(port.rx_gain_register, 0x79)
 
     def test_gain_query_reads_hardware_without_reconfiguring_it(self):
         self.run_command(ACTION="INIT", PORT="1")
@@ -980,17 +987,17 @@ class PluginTests(unittest.TestCase):
         self.assertIn("run ACTION=INIT first", output[0])
         self.assertFalse(self.ports[0].writes)
 
-    def test_gain_query_shows_profile_reload_after_scan(self):
+    def test_configured_gain_replaces_old_profile_before_scan(self):
         # Model a profile already retained from an earlier firmware/plugin
         # run: restarting Klipper does not power-cycle the PN532.
-        self.ports[0].rx_gain_profile = 0x39
+        self.ports[0].rx_gain_profile = 0x59
         self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
         self.assertIn("actual_rx_gain=48 dB",
                       self.run_command(ACTION="GAIN", PORT="1")[0])
         self.run_command(ACTION="READ", PORT="1", TIMEOUT="0.1")
         output = self.run_command(ACTION="GAIN", PORT="1")
-        self.assertIn("CIU_RFCfg=0x39", output[0])
-        self.assertIn("actual_rx_gain=23 dB", output[0])
+        self.assertIn("CIU_RFCfg=0x79", output[0])
+        self.assertIn("actual_rx_gain=48 dB", output[0])
         self.assertIn("selected_rx_gain=48", output[0])
 
     def test_gain_query_failure_marks_reader_unready(self):
@@ -1017,9 +1024,9 @@ class PluginTests(unittest.TestCase):
         dispatch.run_script_from_command(
             "NFC_UART_TEST ACTION=STATUS PORT=1")
         self.assertEqual(plugin.readers[0].rx_gain, 48)
-        self.assertTrue(any("actual_rx_gain=38 dB | selected_rx_gain=48" in line
+        self.assertTrue(any("actual_rx_gain=48 dB | selected_rx_gain=48" in line
                             for line in output))
-        self.assertTrue(any("rx_gain=48 | last=CIU_RFCfg=0x59" in line
+        self.assertTrue(any("rx_gain=48 | last=CIU_RFCfg=0x79" in line
                             for line in output))
 
     def test_failed_gain_write_invalidates_readiness_without_saving_gain(self):
@@ -1031,6 +1038,49 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(self.plugin.readers[0].initialized)
         self.assertEqual(self.plugin.readers[0].rx_gain, 23)
 
+    def test_failed_profile_update_keeps_previous_selection(self):
+        self.run_command(ACTION="INIT", PORT="1")
+        port = self.ports[0]
+        before = len(port.writes)
+        port.fail_config = 0x0a
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
+        self.assertIn("RFConfiguration(rx_gain)", output[0])
+        self.assertEqual(len(port.writes), before + 1)
+        self.assertFalse(self.plugin.readers[0].initialized)
+        self.assertEqual(self.plugin.readers[0].rx_gain, 23)
+        self.assertEqual(port.rx_gain_profile, 0x39)
+        self.assertEqual(port.rx_gain_register, 0x39)
+
+    def test_gain_readback_mismatch_is_not_reported_as_success(self):
+        self.run_command(ACTION="INIT", PORT="1")
+        port = self.ports[0]
+        port.ignore_gain_write = True
+        with self.assertLogs(module.LOG, level="WARNING"):
+            output = self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="48")
+        self.assertIn("verification failed", output[0])
+        self.assertFalse(self.plugin.readers[0].initialized)
+        self.assertEqual(self.plugin.readers[0].rx_gain, 23)
+        port.ignore_gain_write = False
+        self.run_command(ACTION="READ", PORT="1", TIMEOUT="0.1")
+        self.assertTrue(self.plugin.readers[0].initialized)
+        self.assertEqual(port.rx_gain_profile, 0x39)
+        self.assertEqual(port.rx_gain_register, 0x39)
+
+    def test_loop_auto_init_synchronizes_old_profile_once(self):
+        port = self.ports[0]
+        port.rx_gain_profile = port.rx_gain_register = 0x59
+        self.run_command(ACTION="READ", PORT="1", LOOP="1", TIMEOUT="0.1")
+        reactor = self.config.printer.reactor
+        profile = module.make_frame(bytes.fromhex(
+            "32 0a 39 f4 3f 11 4d 85 61 6f 26 62 87"))
+        for _ in range(3):
+            reactor.run_next_timer()
+            self.assertTrue(self.plugin.readers[0].initialized)
+            self.assertEqual(port.rx_gain_register, 0x39)
+            self.assertEqual(port.rx_gain_profile, 0x39)
+        self.assertEqual(port.writes.count(profile), 1)
+
     def test_zero_gain_keeps_current_hardware_setting(self):
         self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="43")
         self.run_command(ACTION="READ", PORT="1")
@@ -1038,8 +1088,8 @@ class PluginTests(unittest.TestCase):
         output = self.run_command(ACTION="GAIN", PORT="1", RX_GAIN="0")
         self.assertIn("unchanged", output[0])
         self.assertEqual(len(self.ports[0].writes), before)
-        self.assertIsNone(self.ports[0].rx_gain_profile)
-        self.assertEqual(self.ports[0].rx_gain_register, 0x59)
+        self.assertEqual(self.ports[0].rx_gain_profile, 0x69)
+        self.assertEqual(self.ports[0].rx_gain_register, 0x69)
         self.assertEqual(self.plugin.readers[0].rx_gain, 0)
 
     def test_invalid_gain_or_timeout_is_rejected_before_io(self):

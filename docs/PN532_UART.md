@@ -403,17 +403,23 @@ then the 23 dB default. Explicit zero is respected at either level.
 
 Every initialization, including the automatic initialization before a
 first `READ` / `DATA` and after a communication failure, applies that
-reader's selected gain. The current experiment matches Happy Hare
-`development` at `fa012e81`: `WriteRegister` (`0x08`) writes CIU_RFCfg at
-`0x6316` as `(gain_code << 4) | 0x08`, with a 200 ms response timeout.
-It uses the same dB encodings, preserves the documented RFLevel value of
-8, and does not write the Type A analog profile or reapply gain every scan.
+reader's selected gain. A nonzero selection updates the PN532 Type A
+106 kbps analog profile through `RFConfiguration` item `0x0A`, synchronizes
+the live CIU_RFCfg register at `0x6316`, and reads it back before reporting
+success. Only the RxGain bits differ from the documented Type A defaults.
+Profile, register-write or readback failures leave the reader uninitialized;
+the next initialization reapplies its saved selection.
 
-This deliberately replaces the previous profile-based implementation for
-HH compatibility testing. Passive activation can reload CIU_RFCfg from
-the PN532's analog profile, so a successful write and the software selection
-do not establish the gain used by a later scan. Restarting Klipper does
-not power-cycle PN532; a profile installed by an earlier plugin can remain.
+Passive activation reloads the analog profile, which now contains the
+configured gain. Normal reads do not repeatedly rewrite the configuration.
+A temporary `ACTION=GAIN RX_GAIN=...` updates both layers in the same way.
+Starting a loop without manual initialization uses this same synchronization
+before its first scan. Explicit zero continues to mean no gain write.
+
+The earlier `ecf2caf2` comparison matched HH's direct-register write and
+reproduced a scan overwriting the selected gain. That diagnostic experiment
+is superseded by this fix; the existing configuration and dB choices remain
+compatible with HH, while actual scan gain must follow the configured value.
 
 `ACTION=GAIN RX_GAIN=48` changes only the selected reader(s) without editing
 the configuration. The selected value is reapplied by a later `INIT` in the
@@ -519,15 +525,14 @@ unprefixed commands until SAM succeeds. The regression checks verify both
 initialization writes, the single-request size limit, failure/recovery,
 ordinary scan framing, and the existing multi-reader/error handling.
 The fake also models the PN532's analog profile reload during passive
-activation. The known gain-retention regression is marked expected failure
-while deliberately matching HH's direct register behavior; it must not be
-reported as proof that the selected gain survives a scan.
+activation. The gain-retention regression is now a normal passing test;
+three regressions failed on the direct-register implementation before the fix.
 
-Gain tests cover the exact HH register command, all dB encodings,
+Gain tests cover profile/current-register synchronization, all dB encodings,
 per-reader/global precedence including explicit zero, actual Klipper
-option-access tracking, read-only register queries, a retained older
-profile overriding a different software selection, I/O failures, and
-temporary selections being reapplied on initialization.
+option-access tracking, read-only register queries, replacing retained older
+profiles, write/readback failures, loop auto-initialization without per-cycle
+rewrites, and temporary selections being reapplied on initialization.
 
 Periodic reading adds twelve cases, bringing the suite to **92 tests**.
 They cover explicit read actions, the default three-second delay, per-port
