@@ -357,7 +357,8 @@ class TestPn532Uart(unittest.TestCase):
         self.assertEqual(data['format'], 'raw_json')
         self.assertEqual(len(bytes.fromhex(data['raw_hex'])), 496)
         self.assertIn('123', str(data['spool_ids']))
-        self.assertEqual(chip.rx_gain_profile, 0x39)
+        self.assertIsNone(chip.rx_gain_profile)
+        self.assertEqual(chip.rx_gain_register, 0x59)
         self.assertFalse(chip.target_selected)
 
     def test_largest_rx_report_fits_one_klipper_message(self):

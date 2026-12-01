@@ -403,17 +403,17 @@ then the 23 dB default. Explicit zero is respected at either level.
 
 Every initialization, including the automatic initialization before a
 first `READ` / `DATA` and after a communication failure, applies that
-reader's selected gain. It remains active through ordinary scans without
-repeating the configuration write on each read. A nonzero selection
-uses the same gain codes as HH's `rx_gain.py`. The value is installed through
-the PN532 Type A 106 kbps analog profile (`RFConfiguration`, CfgItem `0x0A`).
-Only the RxGain bits of the documented profile are changed; the remaining
-analog values retain the defaults used by NXP and nfcpy.
+reader's selected gain. The current experiment matches Happy Hare
+`development` at `fa012e81`: `WriteRegister` (`0x08`) writes CIU_RFCfg at
+`0x6316` as `(gain_code << 4) | 0x08`, with a 200 ms response timeout.
+It uses the same dB encodings, preserves the documented RFLevel value of
+8, and does not write the Type A analog profile or reapply gain every scan.
 
-A direct write to CIU_RFCfg at `0x6316` was verified to be overwritten when
-passive activation reloads the protocol profile. The profile mechanism is
-therefore required to keep the selection active during the actual scan.
-Changing only the idle register does not provide that guarantee.
+This deliberately replaces the previous profile-based implementation for
+HH compatibility testing. Passive activation can reload CIU_RFCfg from
+the PN532's analog profile, so a successful write and the software selection
+do not establish the gain used by a later scan. Restarting Klipper does
+not power-cycle PN532; a profile installed by an earlier plugin can remain.
 
 `ACTION=GAIN RX_GAIN=48` changes only the selected reader(s) without editing
 the configuration. The selected value is reapplied by a later `INIT` in the
@@ -421,16 +421,28 @@ same Klipper session. `STATUS` reports this software selection. Restarting
 Klipper returns the selection to the per-reader/global configuration value,
 or 23 dB when neither was specified.
 
+After initialization, omit `RX_GAIN` to read the actual register without
+changing it or automatically initializing the reader:
+
+```text
+NFC_UART_TEST ACTION=GAIN PORT=1
+```
+
+The response reports `CIU_RFCfg`, `actual_rx_gain` decoded from bits 6:4,
+and `selected_rx_gain` retained by the software. Query before and after
+`ACTION=READ` or `ACTION=DATA` to compare them. An uninitialized reader is
+reported as an error; run `ACTION=INIT` explicitly before querying it.
+
 Zero means **do not write the gain register**. It does not restore a previous
 or power-on gain. For a comparison after setting 48 dB, explicitly select
 the desired baseline, for example the documented Type A default `RX_GAIN=38`,
 rather than assuming zero
 will undo the register write. Receiver gain is not transmitter power.
 
-The updated reader passed 33 transport/diagnostic tests, including the
+The earlier profile-based reader passed 33 transport/diagnostic tests, including the
 real seven-byte UID payload captured over USB. On printer 140, an isolated
 run first showed that an idle register write to `0x78` became `0x59` after
-scanning. The final profile implementation was then verified after scans:
+scanning. That profile implementation was then verified after scans:
 48 dB read back as `0x79`, 33 dB as `0x49`, and 38 dB as `0x59`; one of these
 scans returned the real seven-byte UID. Defaults were restored afterward.
 Normal no-tag timeout cleanup also passed. Physical CAN-board tag reads remain a
@@ -507,13 +519,15 @@ unprefixed commands until SAM succeeds. The regression checks verify both
 initialization writes, the single-request size limit, failure/recovery,
 ordinary scan framing, and the existing multi-reader/error handling.
 The fake also models the PN532's analog profile reload during passive
-activation, so an idle-only gain register write fails the regression.
+activation. The known gain-retention regression is marked expected failure
+while deliberately matching HH's direct register behavior; it must not be
+reported as proof that the selected gain survives a scan.
 
-The default/per-reader gain update brings the full PN532 suite to 80 tests.
-Coverage includes 23 dB on automatic DATA initialization, profile retention
-across later scans, per-reader/global precedence including explicit zero,
-actual Klipper option-access tracking, invalid settings, and temporary
-overrides surviving recovery while restart reloads configured defaults.
+Gain tests cover the exact HH register command, all dB encodings,
+per-reader/global precedence including explicit zero, actual Klipper
+option-access tracking, read-only register queries, a retained older
+profile overriding a different software selection, I/O failures, and
+temporary selections being reapplied on initialization.
 
 Periodic reading adds twelve cases, bringing the suite to **92 tests**.
 They cover explicit read actions, the default three-second delay, per-port

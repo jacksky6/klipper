@@ -26,8 +26,6 @@ LOG = logging.getLogger(__name__)
 RX_GAIN_CODES = {18: 2, 23: 3, 33: 4, 38: 5, 43: 6, 48: 7}
 RX_GAIN_VALUES = (0,) + tuple(sorted(RX_GAIN_CODES))
 DEFAULT_RX_GAIN = 23
-# UM0701-02 RFConfiguration CfgItem 0x0A defaults, also used by nfcpy.
-TYPE_A_106_ANALOG = bytes.fromhex("59 f4 3f 11 4d 85 61 6f 26 62 87")
 
 
 class TestError(RuntimeError):
@@ -178,16 +176,32 @@ class Reader:
         if db not in RX_GAIN_VALUES:
             raise TestError("Unsupported rx_gain %s" % db)
         if db:
-            # Passive activation reloads this analog profile. A direct write
-            # to CIU_RFCfg (0x6316) is overwritten when the scan starts.
-            value = ((TYPE_A_106_ANALOG[0] & ~0x70)
-                     | (RX_GAIN_CODES[db] << 4))
+            # Match Happy Hare's _PN532Base.set_rx_gain(): write CIU_RFCfg
+            # with RxGain in bits 6:4 and the documented RFLevel value of 8.
+            # Passive activation can reload it; GAIN without RX_GAIN reads
+            # the actual register rather than assuming this selection stuck.
+            value = (RX_GAIN_CODES[db] << 4) | 0x08
             self._command(
-                "RFConfiguration(rx_gain)",
-                b"\x32\x0a" + bytes([value]) + TYPE_A_106_ANALOG[1:])
+                "WriteRegister(rx_gain)",
+                b"\x08\x63\x16" + bytes([value]), timeout=.200)
         self.rx_gain = db
         return ("rx_gain=%d dB" % db if db else
                 "rx_gain=0: hardware gain unchanged")
+
+    def read_rx_gain(self):
+        if not self.initialized:
+            raise TestError("Reader is not initialized; run ACTION=INIT first")
+        value = self._command("ReadRegister(rx_gain)", b"\x06\x63\x16",
+                              timeout=.200)
+        if len(value) != 1:
+            raise TestError("ReadRegister(rx_gain): expected one byte")
+        register = value[0]
+        code = (register >> 4) & 7
+        db = next((db for db, encoded in RX_GAIN_CODES.items()
+                   if encoded == code), None)
+        actual = "%d dB" % db if db is not None else "unknown (code %d)" % code
+        return ("CIU_RFCfg=0x%02X | actual_rx_gain=%s | selected_rx_gain=%d"
+                % (register, actual, self.rx_gain))
 
     def version(self):
         reply = self._command("GetFirmwareVersion", b"\x02", wake=True)
@@ -445,7 +459,7 @@ class PN532UartTest:
                 raise gcmd.error("TIMEOUT must be finite")
         elif action == "GAIN":
             gain = gcmd.get_int("RX_GAIN", None, minval=0)
-            if gain not in RX_GAIN_VALUES:
+            if gain is not None and gain not in RX_GAIN_VALUES:
                 raise gcmd.error("GAIN requires RX_GAIN=0,18,23,33,38,43,48")
         if loop == 1:
             if action not in ("READ", "DATA"):
@@ -505,9 +519,12 @@ class PN532UartTest:
             elif action in ("READ", "DATA"):
                 result = reader.scan(timeout, read_data=action == "DATA")
             elif action == "GAIN":
-                if gain and not reader.initialized:
-                    reader.init()
-                result = reader.set_rx_gain(gain)
+                if gain is None:
+                    result = reader.read_rx_gain()
+                else:
+                    if gain and not reader.initialized:
+                        reader.init()
+                    result = reader.set_rx_gain(gain)
             else:
                 result = reader.version()
         except (TestError, TagDataError) as error:
